@@ -168,7 +168,8 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
 LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
                                    const std::string& user_text,
                                    std::shared_ptr<TurnCancelToken> cancel,
-                                   DeltaCallback on_delta) {
+                                   DeltaCallback on_delta,
+                                   ToolStartCallback on_tool_start) {
   LlmResult res;
   if (!http_) {
     res.error = "missing HttpsStreamClient";
@@ -331,6 +332,9 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
       for (const auto& [idx, tc] : tool_calls) {
         const std::string call_id = tc.id.empty() ? ("call_" + std::to_string(idx)) : tc.id;
         std::string tool_output;
+        if (on_tool_start && (tc.name == "get_weather" || tc.name == "web_search")) {
+          on_tool_start(tc.name);
+        }
         if (tc.name == "get_weather" && weather_ && weather_->Enabled()) {
           std::string location;
           try {

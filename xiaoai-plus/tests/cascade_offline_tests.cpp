@@ -430,7 +430,7 @@ class FakeLlm final : public LlmProvider {
  public:
   const char* Name() const override { return "fake_llm"; }
   LlmResult StreamChat(uint64_t, const std::string&, std::shared_ptr<TurnCancelToken> cancel,
-                       DeltaCallback on_delta) override {
+                       DeltaCallback on_delta, ToolStartCallback = nullptr) override {
     LlmResult r;
     r.ok = true;
     for (const auto& d : deltas) {
@@ -505,6 +505,7 @@ void TestCascadeAppFsmAndInterrupt() {
   cfg.conversation.long_silence_ms = 300;
   cfg.conversation.wake_cue_mute_ms = 80;
   cfg.conversation.wake_reply_text.clear();
+  cfg.conversation.tool_wait_text.clear();
   cfg.tts.playback_gain = 1.0f;
 
   auto bridge = std::make_shared<FakeBridge>();

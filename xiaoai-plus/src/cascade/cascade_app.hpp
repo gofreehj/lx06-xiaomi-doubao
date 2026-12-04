@@ -209,10 +209,11 @@ class CascadeApp {
   VadEndpoint vad_;
   wakeup::ExitEchoGuard echo_guard_;
 
-  // Pre-synthesized spoken wake reply ("在呢") cached in RAM (0ms playback, zero flash I/O)
+  // Pre-synthesized spoken cues ("在呢" / "稍等") cached in RAM (0ms playback, zero flash I/O)
   std::mutex wake_reply_mu_;
   std::vector<uint8_t> wake_reply_pcm_;
   int wake_reply_duration_ms_{0};
+  std::vector<uint8_t> tool_wait_pcm_;
 
   CascadeMetrics metrics_;
 

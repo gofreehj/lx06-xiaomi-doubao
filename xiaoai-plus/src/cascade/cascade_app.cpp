@@ -477,36 +477,41 @@ void CascadeApp::FsmActorLoop() {
 }
 
 void CascadeApp::PrewarmWakeReply() {
-  if (!tts_ || cfg_.conversation.wake_reply_text.empty()) return;
-  auto cancel = std::make_shared<TurnCancelToken>();
-  std::vector<uint8_t> pcm;
-  pcm.reserve(48000);
-  const bool started = tts_->BeginTurn(
-      0, cancel,
-      [&](const uint8_t* data, size_t len) -> bool {
-        if (!running_.load(std::memory_order_acquire)) return false;
-        if (data && len > 0 && pcm.size() < 48000 * 3) {
-          pcm.insert(pcm.end(), data, data + len);
-        }
-        return true;
-      });
-  if (!started) {
-    spdlog::warn("CascadeApp: wake reply prewarm BeginTurn failed, falling back to tone cue");
-    return;
-  }
-  tts_->FeedText(cfg_.conversation.wake_reply_text);
-  tts_->Finish(5000);
-  if (pcm.size() >= 1920) {  // >= 40ms valid 24kHz PCM
-    ApplyPlaybackGainAndSoftLimit(&pcm, cfg_.tts.playback_gain);
-    const int duration_ms = static_cast<int>((static_cast<uint64_t>(pcm.size()) * 1000ULL) / 48000ULL);
-    {
-      std::lock_guard<std::mutex> lock(wake_reply_mu_);
-      wake_reply_pcm_ = std::move(pcm);
-      wake_reply_duration_ms_ = duration_ms;
+  if (!tts_) return;
+  auto synth_to_ram = [&](const std::string& text, std::vector<uint8_t>* out_pcm, int* out_ms) {
+    if (text.empty() || !out_pcm) return;
+    auto cancel = std::make_shared<TurnCancelToken>();
+    std::vector<uint8_t> pcm;
+    pcm.reserve(48000);
+    const bool started = tts_->BeginTurn(
+        0, cancel,
+        [&](const uint8_t* data, size_t len) -> bool {
+          if (!running_.load(std::memory_order_acquire)) return false;
+          if (data && len > 0 && pcm.size() < 48000 * 3) {
+            pcm.insert(pcm.end(), data, data + len);
+          }
+          return true;
+        });
+    if (!started) {
+      spdlog::warn("CascadeApp: prewarm '{}' BeginTurn failed", text);
+      return;
     }
-    spdlog::info("CascadeApp: prewarmed wake reply '{}' ({}ms, {}B)",
-                 cfg_.conversation.wake_reply_text, duration_ms, wake_reply_pcm_.size());
-  }
+    tts_->FeedText(text);
+    tts_->Finish(5000);
+    if (pcm.size() >= 1920) {
+      ApplyPlaybackGainAndSoftLimit(&pcm, cfg_.tts.playback_gain);
+      const int duration_ms = static_cast<int>((static_cast<uint64_t>(pcm.size()) * 1000ULL) / 48000ULL);
+      {
+        std::lock_guard<std::mutex> lock(wake_reply_mu_);
+        *out_pcm = std::move(pcm);
+        if (out_ms) *out_ms = duration_ms;
+      }
+      spdlog::info("CascadeApp: prewarmed cue '{}' ({}ms, {}B)", text, duration_ms, out_pcm->size());
+    }
+  };
+
+  synth_to_ram(cfg_.conversation.wake_reply_text, &wake_reply_pcm_, &wake_reply_duration_ms_);
+  synth_to_ram(cfg_.conversation.tool_wait_text, &tool_wait_pcm_, nullptr);
 }
 
 void CascadeApp::TurnPipelineLoop() {
@@ -680,6 +685,7 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   bool first_delta = true;
   int64_t t_first_clause = 0;
 
+  std::atomic<bool> tool_cue_played{false};
   LlmResult llm_res = llm_->StreamChat(
       job.turn_id, asr_res.text, job.cancel,
       [&](const std::string& delta) -> bool {
@@ -704,6 +710,28 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
           if (!tts_->FeedText(c)) return false;
         }
         return true;
+      },
+      [&](const std::string& tool_name) {
+        if (is_stale() || tool_cue_played.exchange(true)) return;
+        std::vector<uint8_t> wait_pcm;
+        {
+          std::lock_guard<std::mutex> lock(wake_reply_mu_);
+          wait_pcm = tool_wait_pcm_;
+        }
+        if (wait_pcm.empty()) return;
+        spdlog::info("CascadeTurn: turn={} playing prewarmed tool cue '{}' for {}",
+                     job.turn_id, cfg_.conversation.tool_wait_text, tool_name);
+        bridge_->SendLedMode(device::LedMode::kSpeak);
+        size_t offset = 0;
+        while (offset < wait_pcm.size()) {
+          if (is_stale()) return;
+          const size_t chunk_len = std::min(kPlayChunkBytes, wait_pcm.size() - offset);
+          std::vector<uint8_t> chunk(wait_pcm.begin() + static_cast<std::ptrdiff_t>(offset),
+                                     wait_pcm.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
+          if (!bridge_->Play(chunk, play_gen, false)) return;
+          pushed_pcm_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+          offset += chunk_len;
+        }
       });
   trace.llm_r0_ttft_ms = llm_res.r0_first_packet_ms;
   trace.tool_name = llm_res.tool_name;

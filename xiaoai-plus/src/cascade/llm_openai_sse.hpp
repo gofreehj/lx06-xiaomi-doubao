@@ -31,7 +31,8 @@ class OpenAiSseLlm final : public LlmProvider {
   LlmResult StreamChat(uint64_t turn_id,
                        const std::string& user_text,
                        std::shared_ptr<TurnCancelToken> cancel,
-                       DeltaCallback on_delta) override;
+                       DeltaCallback on_delta,
+                       ToolStartCallback on_tool_start = nullptr) override;
 
   void ClearHistory() override;
 

@@ -38,6 +38,7 @@ struct ConversationConfig {
   std::string usage_dir{"/tmp/xiaoai-cascade/usage"};
   int wake_cue_mute_ms{220};
   std::string wake_reply_text{"在呢"};
+  std::string tool_wait_text{"稍等"};
 };
 
 struct AsrConfig {

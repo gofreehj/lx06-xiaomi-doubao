@@ -26,6 +26,8 @@ class LlmProvider {
  public:
   // Called incrementally with UTF-8 content deltas; return false to abort early.
   using DeltaCallback = std::function<bool(const std::string& delta)>;
+  // Optional callback fired immediately when a tool call (e.g. web_search/get_weather) starts.
+  using ToolStartCallback = std::function<void(const std::string& tool_name)>;
 
   virtual ~LlmProvider() = default;
 
@@ -34,7 +36,8 @@ class LlmProvider {
   virtual LlmResult StreamChat(uint64_t turn_id,
                                const std::string& user_text,
                                std::shared_ptr<TurnCancelToken> cancel,
-                               DeltaCallback on_delta) = 0;
+                               DeltaCallback on_delta,
+                               ToolStartCallback on_tool_start = nullptr) = 0;
 
   virtual void ClearHistory() = 0;
 };

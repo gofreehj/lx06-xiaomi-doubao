@@ -169,6 +169,7 @@ bool ParseCascadeConfigText(const std::string& ini_text, CascadeConfig* out, std
       else if (key == "usage_dir") cfg.conversation.usage_dir = val;
       else if (key == "wake_cue_mute_ms") { if (!ParseInt(val, &cfg.conversation.wake_cue_mute_ms)) return bad_num("wake_cue_mute_ms"); }
       else if (key == "wake_reply_text") cfg.conversation.wake_reply_text = val;
+      else if (key == "tool_wait_text") cfg.conversation.tool_wait_text = val;
     } else if (section == "asr") {
       if (key == "provider") cfg.asr.provider = val;
       else if (key == "ws_url") cfg.asr.ws_url = val;
