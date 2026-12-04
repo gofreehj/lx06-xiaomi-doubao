@@ -330,7 +330,7 @@ void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
           const size_t chunk_len = std::min(kPlayChunkBytes, reply_pcm.size() - offset);
           std::vector<uint8_t> chunk(reply_pcm.begin() + static_cast<std::ptrdiff_t>(offset),
                                      reply_pcm.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
-          bridge_->Play(chunk, gen, false);
+          bridge_->Play(chunk, gen, true);
           offset += chunk_len;
         }
         listen_mute_until_ms_.store(NowSteadyMs() + reply_ms + 100,
@@ -338,7 +338,7 @@ void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
       } else {
         auto cue = audio::MakeSessionCue(audio::SessionCue::kWake, cfg_.tts.playback_gain);
         if (!cue.empty()) {
-          bridge_->Play(cue, gen, false);
+          bridge_->Play(cue, gen, true);
         }
         listen_mute_until_ms_.store(NowSteadyMs() + cfg_.conversation.wake_cue_mute_ms,
                                     std::memory_order_release);
@@ -632,6 +632,76 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   std::atomic<int64_t> t_tts_ready{0};
   std::atomic<int64_t> t_tts_first_pcm{0};
 
+  // Async drain handle for the prewarmed tool-wait cue ("稍等"): lets web_search/LLM run
+  // in parallel while LX06 finishes the cue and cleanly closes aplay (zero underrun gap).
+  std::mutex tool_drain_mu;
+  std::thread tool_drain_thread;
+  auto join_tool_drain = [&]() {
+    std::thread t;
+    {
+      std::lock_guard<std::mutex> lk(tool_drain_mu);
+      t = std::move(tool_drain_thread);
+    }
+    if (t.joinable()) t.join();
+  };
+  struct ScopedJoin {
+    std::function<void()> fn;
+    ~ScopedJoin() {
+      if (fn) fn();
+    }
+  } tool_drain_guard{join_tool_drain};
+
+  // Per-turn PCM coalescer + 256ms (12,288 B @ 24kHz) startup pre-roll buffer.
+  // Feeds LX06 fixed 4096 B (85ms) chunks so ALSA never starves on small TTS fragments.
+  constexpr size_t kPlayPrerollBytes = 12288;
+  std::mutex pcm_buf_mu;
+  std::vector<uint8_t> pcm_buf;
+  pcm_buf.reserve(kPlayPrerollBytes + kPlayChunkBytes);
+  bool preroll_flushed = false;
+
+  auto flush_pcm_buf = [&](bool flush_all) -> bool {
+    std::vector<std::vector<uint8_t>> to_send;
+    bool need_join_tool = false;
+    {
+      std::lock_guard<std::mutex> lk(pcm_buf_mu);
+      if (!preroll_flushed) {
+        if (!flush_all && pcm_buf.size() < kPlayPrerollBytes) {
+          return true;
+        }
+        if (pcm_buf.empty()) return true;
+        preroll_flushed = true;
+        need_join_tool = true;
+      }
+      size_t offset = 0;
+      while (pcm_buf.size() - offset >= kPlayChunkBytes) {
+        to_send.emplace_back(pcm_buf.begin() + static_cast<std::ptrdiff_t>(offset),
+                             pcm_buf.begin() + static_cast<std::ptrdiff_t>(offset + kPlayChunkBytes));
+        offset += kPlayChunkBytes;
+      }
+      if (flush_all && offset < pcm_buf.size()) {
+        to_send.emplace_back(pcm_buf.begin() + static_cast<std::ptrdiff_t>(offset), pcm_buf.end());
+        offset = pcm_buf.size();
+      }
+      if (offset > 0) {
+        pcm_buf.erase(pcm_buf.begin(), pcm_buf.begin() + static_cast<std::ptrdiff_t>(offset));
+      }
+    }
+    if (need_join_tool) {
+      join_tool_drain();
+      if (!is_stale()) {
+        bridge_->SendLedMode(device::LedMode::kSpeak);
+      }
+    }
+    for (const auto& chunk : to_send) {
+      if (is_stale()) return false;
+      if (!bridge_->Play(chunk, play_gen, true)) {
+        return false;
+      }
+      pushed_pcm_bytes.fetch_add(chunk.size(), std::memory_order_relaxed);
+    }
+    return true;
+  };
+
   std::atomic<bool> tts_started{false};
   std::thread tts_connect_thread([&]() {
     const bool ok = tts_->BeginTurn(
@@ -648,22 +718,13 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
             t_tts_first_pcm.store(now_ms, std::memory_order_release);
             spdlog::info("CascadeTurn: turn={} TTS first_pcm ({}ms from endpoint)",
                          job.turn_id, now_ms - t_turn_start);
-            bridge_->SendLedMode(device::LedMode::kSpeak);
           }
 
-          size_t offset = 0;
-          while (offset < scaled.size()) {
-            if (is_stale()) return false;
-            const size_t chunk_len = std::min(kPlayChunkBytes, scaled.size() - offset);
-            std::vector<uint8_t> chunk(scaled.begin() + static_cast<std::ptrdiff_t>(offset),
-                                       scaled.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
-            if (!bridge_->Play(chunk, play_gen, true)) {
-              return false;
-            }
-            pushed_pcm_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
-            offset += chunk_len;
+          {
+            std::lock_guard<std::mutex> lk(pcm_buf_mu);
+            pcm_buf.insert(pcm_buf.end(), scaled.begin(), scaled.end());
           }
-          return true;
+          return flush_pcm_buf(/*flush_all=*/false);
         });
     if (ok) {
       t_tts_ready.store(NowSteadyMs(), std::memory_order_release);
@@ -728,9 +789,15 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
           const size_t chunk_len = std::min(kPlayChunkBytes, wait_pcm.size() - offset);
           std::vector<uint8_t> chunk(wait_pcm.begin() + static_cast<std::ptrdiff_t>(offset),
                                      wait_pcm.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
-          if (!bridge_->Play(chunk, play_gen, false)) return;
-          pushed_pcm_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+          if (!bridge_->Play(chunk, play_gen, true)) return;
           offset += chunk_len;
+        }
+        const auto cue_timeout = ComputeDrainTimeout(wait_pcm.size());
+        std::lock_guard<std::mutex> lk(tool_drain_mu);
+        if (!is_stale()) {
+          tool_drain_thread = std::thread([this, play_gen, cue_timeout]() {
+            bridge_->Drain(play_gen, cue_timeout);
+          });
         }
       });
   trace.llm_r0_ttft_ms = llm_res.r0_first_packet_ms;
@@ -758,6 +825,9 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
       echo_guard_.Update(turn_id_str, llm_res.full_text, /*done=*/true, /*created=*/false);
     }
     tts_->Finish(cfg_.tts.request_timeout_ms);
+    if (!is_stale()) {
+      flush_pcm_buf(/*flush_all=*/true);
+    }
   }
 
   const int64_t ready_ms = t_tts_ready.load(std::memory_order_acquire);

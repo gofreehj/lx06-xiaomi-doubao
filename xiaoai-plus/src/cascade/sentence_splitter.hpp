@@ -7,7 +7,7 @@ namespace xiaoai_plus::cascade {
 
 struct SplitterConfig {
   size_t first_min_chars{6};
-  size_t next_min_chars{2};
+  size_t next_min_chars{12};
   size_t max_clause_chars{36};
 };
 

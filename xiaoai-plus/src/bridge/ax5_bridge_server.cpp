@@ -460,7 +460,11 @@ void Ax5BridgeServer::ClientWriteLoop(int client_fd) {
         break;
       }
     } else if (send_play) {
-      const uint8_t flags = play.notify ? kFlagNotify : 0;
+      // Always request kChunkAck from LX06 so every downlink chunk returns its
+      // flow-control credits and pops inflight_chunks_ (LX06 AplayPlayer skips
+      // OnLocalChunkProcessed when notify==false, which permanently leaks credits).
+      // Upper-layer callbacks on AX5 still honor matched.notify.
+      const uint8_t flags = kFlagNotify;
       if (!WriteFrame(client_fd, FrameType::kAudioDown, play.bytes.data(),
                       static_cast<uint32_t>(play.bytes.size()),
                       static_cast<uint32_t>(play.generation), play.seq, 0, flags, 4000)) {
