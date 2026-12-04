@@ -25,7 +25,7 @@ struct WakeupConfig {
   float kws_threshold{0.12f};
   float exit_playback_threshold{0.45f};
   int kws_num_threads{2};
-  int s32_shift{13};
+  int s32_shift{12};
 };
 
 struct ConversationConfig {
