@@ -537,25 +537,51 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
 
   // 1. Finalize ASR transcript
   const int64_t t_turn_start = NowSteadyMs();
+  TurnTrace trace;
+  trace.turn_id = job.turn_id;
+
+  auto emit_trace = [&]() {
+    trace.turn_total_ms = NowSteadyMs() - t_turn_start;
+    std::function<void(const TurnTrace&)> cb;
+    {
+      std::lock_guard<std::mutex> lock(trace_cb_mu_);
+      cb = on_turn_trace_;
+    }
+    if (cb) cb(trace);
+  };
+
   AsrResult asr_res;
   if (asr_ && job.asr_session_started) {
     asr_res = asr_->FinishAndGetFinal(cfg_.asr.final_timeout_ms);
   }
-  if (is_stale()) return;
+  if (is_stale()) {
+    trace.cancelled = true;
+    emit_trace();
+    return;
+  }
 
   const int64_t t_asr_done = NowSteadyMs();
+  trace.asr_final_ms = t_asr_done - t_turn_start;
+  trace.asr_audio_ms = asr_res.audio_ms;
+  trace.asr_text = asr_res.text;
   if (!asr_res.ok || asr_res.text.empty()) {
+    trace.error = asr_res.error;
     spdlog::warn("CascadeTurn: turn={} ASR empty/failed ({}ms, ok={}, err='{}')",
-                 job.turn_id, t_asr_done - t_turn_start, asr_res.ok, asr_res.error);
+                 job.turn_id, trace.asr_final_ms, asr_res.ok, asr_res.error);
+    emit_trace();
     PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "asr_empty"});
     return;
   }
   spdlog::info("CascadeTurn: turn={} ASR final ({}ms, audio={}ms): '{}'",
-               job.turn_id, t_asr_done - t_turn_start, asr_res.audio_ms, asr_res.text);
+               job.turn_id, trace.asr_final_ms, asr_res.audio_ms, asr_res.text);
 
   // 2. 0ms Local Intent Router
   const LocalIntentResult intent = ClassifyLocalIntent(asr_res.text);
   if (intent.kind == LocalIntentKind::kNoise) {
+    trace.ok = true;
+    trace.local_bypassed = true;
+    trace.local_intent = "noise";
+    emit_trace();
     PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "local_noise"});
     return;
   }
@@ -563,24 +589,34 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
     if (bridge_) {
       bridge_->SendVolumeAdjust(intent.kind == LocalIntentKind::kVolumeUp ? +1 : -1);
     }
+    trace.ok = true;
+    trace.local_bypassed = true;
+    trace.local_intent = (intent.kind == LocalIntentKind::kVolumeUp) ? "volume_up" : "volume_down";
+    emit_trace();
     PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "local_volume"});
     return;
   }
   if (intent.kind == LocalIntentKind::kExit) {
     if (bridge_) {
-      auto cue = audio::MakeSessionCue(audio::SessionCue::kExit, 1.0f);
+      auto cue = audio::MakeSessionCue(audio::SessionCue::kExit, cfg_.tts.playback_gain);
       if (!cue.empty()) {
         const uint64_t gen = bridge_->PlayerGeneration();
         bridge_->Play(cue, gen, true);
         bridge_->Drain(gen, ComputeDrainTimeout(cue.size()));
       }
     }
+    trace.ok = true;
+    trace.local_bypassed = true;
+    trace.local_intent = "exit";
+    emit_trace();
     PostEvent(FsmEvent{EventType::kTurnToIdle, job.turn_id, "local_exit"});
     return;
   }
 
   // 3. Launch TTS handshake in parallel with streaming LLM to eliminate 500-700ms serial latency.
   if (!llm_ || !tts_ || !bridge_) {
+    trace.error = "missing_provider";
+    emit_trace();
     PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "missing_provider"});
     return;
   }
@@ -588,6 +624,8 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   const uint64_t play_gen = bridge_->PlayerGeneration();
   std::atomic<size_t> pushed_pcm_bytes{0};
   std::atomic<bool> speaking_led_sent{false};
+  std::atomic<int64_t> t_tts_ready{0};
+  std::atomic<int64_t> t_tts_first_pcm{0};
 
   std::atomic<bool> tts_started{false};
   std::thread tts_connect_thread([&]() {
@@ -601,8 +639,10 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
           ApplyPlaybackGainAndSoftLimit(&scaled, cfg_.tts.playback_gain);
 
           if (!speaking_led_sent.exchange(true)) {
+            const int64_t now_ms = NowSteadyMs();
+            t_tts_first_pcm.store(now_ms, std::memory_order_release);
             spdlog::info("CascadeTurn: turn={} TTS first_pcm ({}ms from endpoint)",
-                         job.turn_id, NowSteadyMs() - t_turn_start);
+                         job.turn_id, now_ms - t_turn_start);
             bridge_->SendLedMode(device::LedMode::kSpeak);
           }
 
@@ -620,6 +660,9 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
           }
           return true;
         });
+    if (ok) {
+      t_tts_ready.store(NowSteadyMs(), std::memory_order_release);
+    }
     tts_started.store(ok, std::memory_order_release);
   });
 
@@ -635,14 +678,17 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   SentenceSplitter splitter;
   const std::string turn_id_str = std::to_string(job.turn_id);
   bool first_delta = true;
+  int64_t t_first_clause = 0;
 
   LlmResult llm_res = llm_->StreamChat(
       job.turn_id, asr_res.text, job.cancel,
       [&](const std::string& delta) -> bool {
         if (is_stale()) return false;
         if (first_delta) {
+          const int64_t now_ms = NowSteadyMs();
+          trace.llm_first_text_ms = now_ms - t_asr_done;
           spdlog::info("CascadeTurn: turn={} LLM first_delta ({}ms from endpoint)",
-                       job.turn_id, NowSteadyMs() - t_turn_start);
+                       job.turn_id, now_ms - t_turn_start);
         }
         echo_guard_.Update(turn_id_str, delta, /*done=*/false, /*created=*/first_delta);
         first_delta = false;
@@ -650,12 +696,23 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
         auto clauses = splitter.Feed(delta);
         for (const auto& c : clauses) {
           if (is_stale()) return false;
+          if (t_first_clause == 0) {
+            t_first_clause = NowSteadyMs();
+            trace.first_clause_ms = t_first_clause - t_asr_done;
+          }
           if (!ensure_tts_ready()) return false;
           if (!tts_->FeedText(c)) return false;
         }
         return true;
       });
+  trace.llm_r0_ttft_ms = llm_res.r0_first_packet_ms;
+  trace.tool_name = llm_res.tool_name;
+  trace.tool_ms = llm_res.tool_ms;
+  trace.llm_text = llm_res.full_text;
+  trace.prompt_tokens = llm_res.prompt_tokens;
+  trace.completion_tokens = llm_res.completion_tokens;
   if (!llm_res.ok && !llm_res.cancelled) {
+    trace.error = llm_res.error;
     spdlog::error("CascadeTurn: turn={} LLM failed: {}", job.turn_id, llm_res.error);
   }
 
@@ -663,6 +720,10 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   if (!is_stale() && tts_ok) {
     std::string tail = splitter.Flush();
     if (!tail.empty()) {
+      if (t_first_clause == 0) {
+        t_first_clause = NowSteadyMs();
+        trace.first_clause_ms = t_first_clause - t_asr_done;
+      }
       tts_->FeedText(tail);
     }
     if (!llm_res.full_text.empty()) {
@@ -671,10 +732,31 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
     tts_->Finish(cfg_.tts.request_timeout_ms);
   }
 
-  if (is_stale()) return;
+  const int64_t ready_ms = t_tts_ready.load(std::memory_order_acquire);
+  if (ready_ms > 0) {
+    trace.tts_connect_ms = ready_ms - t_asr_done;
+    if (t_first_clause > 0 && ready_ms > t_first_clause) {
+      trace.tts_exposed_wait_ms = ready_ms - t_first_clause;
+    }
+  }
+  const int64_t first_pcm_ms = t_tts_first_pcm.load(std::memory_order_acquire);
+  if (first_pcm_ms > 0) {
+    trace.tts_first_pcm_ms = first_pcm_ms - t_turn_start;
+    const int64_t synth_base = std::max(t_first_clause, ready_ms);
+    if (synth_base > 0 && first_pcm_ms >= synth_base) {
+      trace.tts_synth_first_ms = first_pcm_ms - synth_base;
+    }
+  }
+  trace.pushed_pcm_bytes = pushed_pcm_bytes.load(std::memory_order_relaxed);
+
+  if (is_stale()) {
+    trace.cancelled = true;
+    emit_trace();
+    return;
+  }
 
   // 4. Dynamic Drain timeout based on actual pushed PCM duration + 3000ms buffer.
-  const size_t total_bytes = pushed_pcm_bytes.load(std::memory_order_relaxed);
+  const size_t total_bytes = trace.pushed_pcm_bytes;
   if (total_bytes > 0) {
     const auto drain_timeout = ComputeDrainTimeout(total_bytes);
     metrics_.last_drain_timeout_ms.store(static_cast<uint64_t>(drain_timeout.count()),
@@ -682,7 +764,20 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
     bridge_->Drain(play_gen, drain_timeout);
   }
 
-  if (is_stale()) return;
+  if (is_stale()) {
+    trace.cancelled = true;
+    emit_trace();
+    return;
+  }
+  trace.ok = llm_res.ok && tts_ok && (total_bytes > 0);
+  emit_trace();
+  spdlog::info(
+      "CascadeTrace: turn={} asr={}ms r0_ttft={}ms tool={}({}ms) clause={}ms tts_conn={}ms "
+      "tts_wait={}ms tts_1st={}ms e2e_1st={}ms pcm={}ms",
+      trace.turn_id, trace.asr_final_ms, trace.llm_r0_ttft_ms,
+      trace.tool_name.empty() ? "none" : trace.tool_name, trace.tool_ms,
+      trace.ClauseWaitMs(), trace.tts_connect_ms, trace.tts_exposed_wait_ms,
+      trace.tts_synth_first_ms, trace.tts_first_pcm_ms, trace.AudioDurationMs());
   metrics_.turns_completed.fetch_add(1, std::memory_order_relaxed);
   if (meter_) meter_->RecordTurn();
   PostEvent(FsmEvent{EventType::kTurnFinished, job.turn_id, "turn_complete"});

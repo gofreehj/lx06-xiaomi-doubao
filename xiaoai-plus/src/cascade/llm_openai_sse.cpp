@@ -87,10 +87,10 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
   if (!llm_cfg_.system_prompt.empty()) {
     std::string sys = llm_cfg_.system_prompt;
     if (wt_on) {
-      sys += "当用户询问天气或气温预报时，必须优先调用get_weather工具查询后再简短口语回答。";
+      sys += "仅当用户询问天气或气温预报时调用get_weather工具。";
     }
     if (ws_on) {
-      sys += "当用户询问实时限行、新闻或最新资料时，必须调用web_search工具查询后再简短口语回答。";
+      sys += "仅当用户询问今天或近期新闻、交通限行、实时股价等必须联网才能知道的时效信息，或明确要求上网搜索时，才调用web_search工具；日常闲聊、笑话、常识、科普百科直接回答，不要调用任何工具。";
     }
     messages.push_back({{"role", "system"}, {"content", sys}});
   }
@@ -144,7 +144,7 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
           {"function",
            {{"name", "web_search"},
             {"description",
-             "联网搜索实时新闻、限行、最新资料。topic可传general或news；time_range可传day、week、month。"},
+             "仅用于查询今天/近期新闻、交通限行、实时动态等时效性信息；常识、笑话、百科直接回答勿调用。topic可传general或news；time_range可传day、week、month。"},
             {"parameters",
              {{"type", "object"},
               {"properties",
@@ -198,6 +198,8 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
   bool aborted_by_cb = false;
   int total_prompt_tokens = 0;
   int total_completion_tokens = 0;
+  const auto t_chat_start = std::chrono::steady_clock::now();
+  bool r0_first_recorded = false;
 
   // At most 2 rounds: round 0 (optional web_search tool_call), round 1 (final spoken answer).
   for (int round = 0; round < 2; ++round) {
@@ -239,6 +241,12 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
               if (c0.contains("delta") && c0["delta"].is_object()) {
                 const auto& delta = c0["delta"];
                 if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
+                  if (round == 0 && !r0_first_recorded) {
+                    r0_first_recorded = true;
+                    res.r0_first_packet_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - t_chat_start)
+                                                 .count();
+                  }
                   for (const auto& tc : delta["tool_calls"]) {
                     if (!tc.is_object()) continue;
                     const int idx = tc.value("index", 0);
@@ -260,6 +268,12 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
                 if (delta.contains("content") && delta["content"].is_string()) {
                   const std::string piece = delta["content"].get<std::string>();
                   if (!piece.empty()) {
+                    if (round == 0 && !r0_first_recorded) {
+                      r0_first_recorded = true;
+                      res.r0_first_packet_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::steady_clock::now() - t_chat_start)
+                                                   .count();
+                    }
                     round_text += piece;
                     res.full_text += piece;
                     if (on_delta && !on_delta(piece)) {
@@ -331,6 +345,8 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
           const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
+          res.tool_name = "get_weather";
+          res.tool_ms += ms;
           spdlog::info("OpenAiSseLlm: turn={} get_weather('{}') took {}ms (out={}B)",
                        turn_id, location, ms, tool_output.size());
         } else if (tc.name == "web_search" && web_search_ && web_search_->Enabled()) {
@@ -349,6 +365,8 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
           const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
+          res.tool_name = "web_search";
+          res.tool_ms += ms;
           spdlog::info("OpenAiSseLlm: turn={} web_search('{}') took {}ms (out={}B)",
                        turn_id, query, ms, tool_output.size());
         } else {

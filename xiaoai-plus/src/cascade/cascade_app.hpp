@@ -19,6 +19,7 @@
 #include "cascade/cost_meter.hpp"
 #include "cascade/llm_provider.hpp"
 #include "cascade/tts_provider.hpp"
+#include "cascade/turn_trace.hpp"
 #include "cascade/vad_endpoint.hpp"
 #include "device/device_control.hpp"
 #include "wakeup/exit_echo_guard.hpp"
@@ -118,6 +119,12 @@ class CascadeApp {
   uint64_t CurrentTurnId() const { return turn_id_.load(std::memory_order_acquire); }
   const CascadeMetrics& Metrics() const { return metrics_; }
 
+  // Optional per-turn trace observer (used by cascade_e2e_bench for structured reporting).
+  void SetOnTurnTrace(std::function<void(const TurnTrace&)> cb) {
+    std::lock_guard<std::mutex> lock(trace_cb_mu_);
+    on_turn_trace_ = std::move(cb);
+  }
+
   // Helper exposed for testing dynamic Drain timeout calculation.
   static std::chrono::milliseconds ComputeDrainTimeout(size_t pushed_pcm_bytes);
 
@@ -208,6 +215,9 @@ class CascadeApp {
   int wake_reply_duration_ms_{0};
 
   CascadeMetrics metrics_;
+
+  std::mutex trace_cb_mu_;
+  std::function<void(const TurnTrace&)> on_turn_trace_;
 
   std::thread audio_thread_;
   std::thread fsm_thread_;

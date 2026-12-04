@@ -3,6 +3,7 @@ project(xiaoai_plus LANGUAGES CXX)
 
 option(XIAOAI_NATIVE_ONLY "Build the native speech frontend without ALSA capture/KWS" OFF)
 option(XIAOAI_CASCADE_HOST_TESTS "Build host-native cascade offline unit tests without sherpa/webrtc" OFF)
+option(XIAOAI_CASCADE_HOST_E2E "Build host-native cascade E2E black-box benchmark without sherpa/webrtc" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +82,25 @@ if(XIAOAI_CASCADE_HOST_TESTS)
   return()
 endif()
 
+if(XIAOAI_CASCADE_HOST_E2E)
+  # Container x86_64 ships versioned shared libs (.so.3/.so.1) without dev symlinks.
+  if(NOT OPENSSL_SSL_LIBRARY AND EXISTS "/usr/lib/x86_64-linux-gnu/libssl.so.3")
+    set(OPENSSL_SSL_LIBRARY "/usr/lib/x86_64-linux-gnu/libssl.so.3" CACHE FILEPATH "" FORCE)
+  endif()
+  if(NOT OPENSSL_CRYPTO_LIBRARY AND EXISTS "/usr/lib/x86_64-linux-gnu/libcrypto.so.3")
+    set(OPENSSL_CRYPTO_LIBRARY "/usr/lib/x86_64-linux-gnu/libcrypto.so.3" CACHE FILEPATH "" FORCE)
+  endif()
+  if(NOT OPENSSL_INCLUDE_DIR AND EXISTS "/usr/include/openssl/ssl.h")
+    set(OPENSSL_INCLUDE_DIR "/usr/include" CACHE PATH "" FORCE)
+  endif()
+  if(NOT ZLIB_LIBRARY AND EXISTS "/usr/lib/x86_64-linux-gnu/libz.so.1")
+    set(ZLIB_LIBRARY "/usr/lib/x86_64-linux-gnu/libz.so.1" CACHE FILEPATH "" FORCE)
+  endif()
+  if(NOT ZLIB_INCLUDE_DIR AND EXISTS "/usr/include/zlib.h")
+    set(ZLIB_INCLUDE_DIR "/usr/include" CACHE PATH "" FORCE)
+  endif()
+endif()
+
 FetchContent_Declare(
   ixwebsocket
   GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
@@ -88,6 +108,32 @@ FetchContent_Declare(
 )
 set(USE_TLS ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(ixwebsocket)
+
+if(XIAOAI_CASCADE_HOST_E2E)
+  add_library(xiaoai_cascade_e2e_core STATIC
+    ${XIAOAI_CASCADE_CORE_SOURCES}
+    src/realtime/frame_codec.cpp
+  )
+  target_include_directories(xiaoai_cascade_e2e_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${OPENSSL_INCLUDE_DIR}
+    ${ZLIB_INCLUDE_DIR}
+  )
+  target_link_libraries(xiaoai_cascade_e2e_core PUBLIC
+    nlohmann_json::nlohmann_json
+    ixwebsocket::ixwebsocket
+    spdlog::spdlog
+    ${ZLIB_LIBRARY}
+    ${OPENSSL_SSL_LIBRARY}
+    ${OPENSSL_CRYPTO_LIBRARY}
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+  )
+  add_executable(cascade_e2e_bench tests/cascade_e2e_bench.cpp)
+  target_link_libraries(cascade_e2e_bench PRIVATE xiaoai_cascade_e2e_core)
+  target_compile_options(cascade_e2e_bench PRIVATE -UNDEBUG)
+  return()
+endif()
 
 if(XIAOAI_NATIVE_ONLY)
   add_executable(xiaoai_native_probe

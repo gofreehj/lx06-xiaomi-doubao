@@ -28,6 +28,11 @@ class WebSearchClient {
                                              const std::string& raw_body,
                                              int max_results);
 
+  // Summarizes raw Baidu Qianfan v2/ai_search/web_search JSON response (exposed for unit tests).
+  static std::string SummarizeBaiduResponse(const std::string& query,
+                                            const std::string& raw_body,
+                                            int max_results);
+
  private:
   WebSearchConfig cfg_;
   std::shared_ptr<HttpsStreamClient> http_;

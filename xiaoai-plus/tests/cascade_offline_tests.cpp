@@ -125,9 +125,9 @@ voice = FunAudioLLM/CosyVoice2-0.5B:anna
 response_format = wav
 [web_search]
 enabled = true
-provider = tavily
-url = https://api.tavily.com/search
-api_key = tvly_test_key
+provider = baidu
+url = https://qianfan.baidubce.com/v2/ai_search/web_search
+api_key = bce_test_key
 max_results = 3
 [weather]
 enabled = true
@@ -141,7 +141,7 @@ default_location = 117.199,39.0851
   assert(sf_cfg.tts.response_format == "wav");
   assert(sf_cfg.llm.extra_body_json["enable_thinking"] == false);
   assert(sf_cfg.web_search.enabled == true);
-  assert(sf_cfg.web_search.provider == "tavily");
+  assert(sf_cfg.web_search.provider == "baidu");
   assert(sf_cfg.web_search.max_results == 3);
   assert(sf_cfg.weather.enabled == true);
   assert(sf_cfg.weather.default_location == "117.199,39.0851");

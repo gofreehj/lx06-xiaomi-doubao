@@ -296,7 +296,7 @@ bool ValidateCascadeConfig(const CascadeConfig& cfg, std::string* error) {
   }
 
   if (cfg.web_search.enabled) {
-    if (cfg.web_search.provider != "tavily") {
+    if (cfg.web_search.provider != "tavily" && cfg.web_search.provider != "baidu") {
       return fail("unsupported web_search.provider: " + cfg.web_search.provider);
     }
     if (cfg.web_search.url.empty() || cfg.web_search.api_key.empty()) {

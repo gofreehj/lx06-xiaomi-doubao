@@ -15,6 +15,9 @@ struct LlmResult {
   std::string full_text;
   int prompt_tokens{0};
   int completion_tokens{0};
+  int64_t r0_first_packet_ms{0};
+  std::string tool_name;
+  int64_t tool_ms{0};
   std::string error;
 };
 

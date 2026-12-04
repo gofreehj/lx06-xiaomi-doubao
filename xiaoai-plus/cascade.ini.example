@@ -84,15 +84,19 @@ playback_gain = 2.2
 # voice = FunAudioLLM/CosyVoice2-0.5B:anna
 # response_format = wav
 
-# --- 可选：厂商中立联网搜索（标准 OpenAI Function Calling -> Tavily） ---
+# --- 可选：厂商中立联网搜索（支持 baidu 百度千帆国内直连免费额度 / tavily） ---
 [web_search]
 enabled = false
-provider = tavily
-url = https://api.tavily.com/search
-api_key = YOUR_TAVILY_KEY
+provider = baidu
+url = https://qianfan.baidubce.com/v2/ai_search/web_search
+api_key = YOUR_QIANFAN_API_KEY
 max_results = 3
-search_depth = basic
-timeout_ms = 6000
+timeout_ms = 5000
+# 切换 Tavily 示例：
+# provider = tavily
+# url = https://api.tavily.com/search
+# api_key = YOUR_TAVILY_KEY
+# search_depth = basic
 
 # --- 可选：和风天气 3 日预报工具（国内 ~150ms 直连） ---
 [weather]
