@@ -9,6 +9,7 @@
 
 #include "audio/aec_webrtc.hpp"
 #include "bridge/ax5_bridge_server.hpp"
+#include "cascade/admin_http_server.hpp"
 #include "cascade/asr_openai_http.hpp"
 #include "cascade/asr_volc_sauc.hpp"
 #include "cascade/cascade_app.hpp"
@@ -72,6 +73,7 @@ class Ax5BridgeAdapter final : public xiaoai_plus::cascade::IBridgeAdapter {
   }
 
   bool NativeBlocked() const override { return server_->NativeBlocked(); }
+  bool ClientConnected() const override { return server_->ClientConnected(); }
   uint64_t PlayerGeneration() const override { return server_->PlayerGeneration(); }
   bool Play(const std::vector<uint8_t>& chunk, uint64_t generation, bool notify) override {
     return server_->Play(chunk, generation, notify);
@@ -195,11 +197,22 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  std::unique_ptr<xiaoai_plus::cascade::AdminHttpServer> admin_server;
+  if (cfg.admin.enabled) {
+    admin_server = std::make_unique<xiaoai_plus::cascade::AdminHttpServer>(
+        config_path, cfg, &app, cost_meter,
+        []() { g_stop_requested.store(true, std::memory_order_release); });
+    if (!admin_server->Start()) {
+      spdlog::warn("AdminHttpServer failed to start; continuing without web console");
+    }
+  }
+
   while (!g_stop_requested.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
 
   spdlog::info("Shutting down xiaoai_cascade_server...");
+  if (admin_server) admin_server->Stop();
   app.Stop();
   return 0;
 }

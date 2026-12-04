@@ -59,6 +59,7 @@ class IBridgeAdapter {
   virtual void SetOnClientDisconnect(std::function<void()> cb) = 0;
 
   virtual bool NativeBlocked() const = 0;
+  virtual bool ClientConnected() const { return true; }
 
   virtual uint64_t PlayerGeneration() const = 0;
   virtual bool Play(const std::vector<uint8_t>& chunk, uint64_t generation, bool notify = true) = 0;
@@ -124,6 +125,17 @@ class CascadeApp {
     std::lock_guard<std::mutex> lock(trace_cb_mu_);
     on_turn_trace_ = std::move(cb);
   }
+
+  // Returns recent completed/cancelled turns (up to 20, newest last) for admin console.
+  std::vector<TurnTrace> RecentTraces() const;
+
+  // Clears multi-turn LLM conversation history.
+  void ClearHistory();
+
+  // Hot-updates safe runtime parameters without restarting the process.
+  void ApplyHotConfig(float playback_gain, int idle_seconds, const std::string& system_prompt);
+
+  bool ClientConnected() const { return bridge_ && bridge_->ClientConnected(); }
 
   // Helper exposed for testing dynamic Drain timeout calculation.
   static std::chrono::milliseconds ComputeDrainTimeout(size_t pushed_pcm_bytes);
@@ -217,8 +229,11 @@ class CascadeApp {
 
   CascadeMetrics metrics_;
 
-  std::mutex trace_cb_mu_;
+  mutable std::mutex trace_cb_mu_;
   std::function<void(const TurnTrace&)> on_turn_trace_;
+  std::deque<TurnTrace> recent_traces_;
+  std::atomic<float> hot_playback_gain_{2.2f};
+  std::atomic<int> hot_idle_seconds_{8};
 
   std::thread audio_thread_;
   std::thread fsm_thread_;

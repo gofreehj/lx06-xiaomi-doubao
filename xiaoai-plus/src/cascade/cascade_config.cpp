@@ -1,12 +1,15 @@
 #include "cascade/cascade_config.hpp"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 namespace xiaoai_plus::cascade {
@@ -223,6 +226,11 @@ bool ParseCascadeConfigText(const std::string& ini_text, CascadeConfig* out, std
       else if (key == "qweather_url") cfg.weather.qweather_url = val;
       else if (key == "default_location") cfg.weather.default_location = val;
       else if (key == "timeout_ms") { if (!ParseInt(val, &cfg.weather.timeout_ms)) return bad_num("timeout_ms"); }
+    } else if (section == "admin") {
+      if (key == "enabled") cfg.admin.enabled = (val == "true" || val == "1" || val == "on" || val == "yes");
+      else if (key == "listen_addr") cfg.admin.listen_addr = val;
+      else if (key == "listen_port") { if (!ParseInt(val, &cfg.admin.listen_port)) return bad_num("listen_port"); }
+      else if (key == "password") cfg.admin.password = val;
     }
   }
 
@@ -314,7 +322,163 @@ bool ValidateCascadeConfig(const CascadeConfig& cfg, std::string* error) {
       return fail("weather requires qweather_url when enabled");
     }
   }
+  if (cfg.admin.enabled) {
+    if (cfg.admin.listen_port <= 0 || cfg.admin.listen_port > 65535) {
+      return fail("admin.listen_port out of range");
+    }
+  }
 
+  return true;
+}
+
+std::string MaskSecret(const std::string& secret) {
+  if (secret.empty()) return "";
+  if (secret.size() <= 6) return "****";
+  return "****" + secret.substr(secret.size() - 4);
+}
+
+bool SaveCascadeConfigAtomic(const std::string& path, const CascadeConfig& cfg, std::string* error) {
+  std::string val_err;
+  if (!ValidateCascadeConfig(cfg, &val_err)) {
+    if (error) *error = val_err;
+    return false;
+  }
+
+  auto sanitize_line = [](std::string s) {
+    for (char& c : s) {
+      if (c == '\r' || c == '\n') c = ' ';
+    }
+    return s;
+  };
+  auto emit_opt = [&](std::ostringstream& os, const char* k, const std::string& v) {
+    if (!v.empty()) os << k << " = " << sanitize_line(v) << "\n";
+  };
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(2);
+  os << "[bridge]\n";
+  os << "mode = " << sanitize_line(cfg.bridge.mode) << "\n";
+  os << "listen_addr = " << sanitize_line(cfg.bridge.listen_addr) << "\n";
+  os << "listen_port = " << cfg.bridge.listen_port << "\n";
+  emit_opt(os, "allowed_client_ip", cfg.bridge.allowed_client_ip);
+  emit_opt(os, "token", cfg.bridge.token);
+  emit_opt(os, "ca_file", cfg.bridge.ca_file);
+
+  os << "\n[wakeup]\n";
+  os << "keywords_file = " << sanitize_line(cfg.wakeup.keywords_file) << "\n";
+  os << "tokens_path = " << sanitize_line(cfg.wakeup.tokens_path) << "\n";
+  os << "encoder_path = " << sanitize_line(cfg.wakeup.encoder_path) << "\n";
+  os << "decoder_path = " << sanitize_line(cfg.wakeup.decoder_path) << "\n";
+  os << "joiner_path = " << sanitize_line(cfg.wakeup.joiner_path) << "\n";
+  os << "kws_threshold = " << cfg.wakeup.kws_threshold << "\n";
+  os << "exit_playback_threshold = " << cfg.wakeup.exit_playback_threshold << "\n";
+  os << "kws_num_threads = " << cfg.wakeup.kws_num_threads << "\n";
+  os << "s32_shift = " << cfg.wakeup.s32_shift << "\n";
+
+  os << "\n[conversation]\n";
+  os << "idle_seconds = " << cfg.conversation.idle_seconds << "\n";
+  os << "short_silence_ms = " << cfg.conversation.short_silence_ms << "\n";
+  os << "long_silence_ms = " << cfg.conversation.long_silence_ms << "\n";
+  os << "max_utterance_seconds = " << cfg.conversation.max_utterance_seconds << "\n";
+  os << "max_history_turns = " << cfg.conversation.max_history_turns << "\n";
+  os << "max_history_chars = " << cfg.conversation.max_history_chars << "\n";
+  os << "history_ttl_seconds = " << cfg.conversation.history_ttl_seconds << "\n";
+  os << "usage_dir = " << sanitize_line(cfg.conversation.usage_dir) << "\n";
+  os << "wake_cue_mute_ms = " << cfg.conversation.wake_cue_mute_ms << "\n";
+  os << "wake_reply_text = " << sanitize_line(cfg.conversation.wake_reply_text) << "\n";
+  os << "tool_wait_text = " << sanitize_line(cfg.conversation.tool_wait_text) << "\n";
+
+  os << "\n[asr]\n";
+  os << "provider = " << sanitize_line(cfg.asr.provider) << "\n";
+  emit_opt(os, "ws_url", cfg.asr.ws_url);
+  emit_opt(os, "resource_id", cfg.asr.resource_id);
+  emit_opt(os, "base_url", cfg.asr.base_url);
+  emit_opt(os, "api_key", cfg.asr.api_key);
+  emit_opt(os, "app_id", cfg.asr.app_id);
+  emit_opt(os, "access_key", cfg.asr.access_key);
+  emit_opt(os, "model", cfg.asr.model);
+  os << "connect_timeout_ms = " << cfg.asr.connect_timeout_ms << "\n";
+  os << "final_timeout_ms = " << cfg.asr.final_timeout_ms << "\n";
+
+  os << "\n[llm]\n";
+  os << "provider = " << sanitize_line(cfg.llm.provider) << "\n";
+  emit_opt(os, "base_url", cfg.llm.base_url);
+  emit_opt(os, "api_key", cfg.llm.api_key);
+  emit_opt(os, "model", cfg.llm.model);
+  if (!cfg.llm.extra_body_json.is_null() && cfg.llm.extra_body_json.is_object() &&
+      !cfg.llm.extra_body_json.empty()) {
+    os << "extra_body_json = " << cfg.llm.extra_body_json.dump() << "\n";
+  } else if (!cfg.llm.extra_body_json_raw.empty()) {
+    os << "extra_body_json = " << sanitize_line(cfg.llm.extra_body_json_raw) << "\n";
+  }
+  os << "system_prompt = " << sanitize_line(cfg.llm.system_prompt) << "\n";
+  os << "max_tokens = " << cfg.llm.max_tokens << "\n";
+  os << "temperature = " << cfg.llm.temperature << "\n";
+  os << "request_timeout_ms = " << cfg.llm.request_timeout_ms << "\n";
+
+  os << "\n[tts]\n";
+  os << "provider = " << sanitize_line(cfg.tts.provider) << "\n";
+  emit_opt(os, "ws_url", cfg.tts.ws_url);
+  emit_opt(os, "resource_id", cfg.tts.resource_id);
+  emit_opt(os, "base_url", cfg.tts.base_url);
+  emit_opt(os, "api_key", cfg.tts.api_key);
+  emit_opt(os, "app_id", cfg.tts.app_id);
+  emit_opt(os, "access_key", cfg.tts.access_key);
+  emit_opt(os, "model", cfg.tts.model);
+  emit_opt(os, "voice", cfg.tts.voice);
+  emit_opt(os, "response_format", cfg.tts.response_format);
+  os << "sample_rate = " << cfg.tts.sample_rate << "\n";
+  os << "playback_gain = " << cfg.tts.playback_gain << "\n";
+  os << "request_timeout_ms = " << cfg.tts.request_timeout_ms << "\n";
+
+  os << "\n[web_search]\n";
+  os << "enabled = " << (cfg.web_search.enabled ? "true" : "false") << "\n";
+  emit_opt(os, "provider", cfg.web_search.provider);
+  emit_opt(os, "url", cfg.web_search.url);
+  emit_opt(os, "api_key", cfg.web_search.api_key);
+  os << "max_results = " << cfg.web_search.max_results << "\n";
+  emit_opt(os, "search_depth", cfg.web_search.search_depth);
+  os << "timeout_ms = " << cfg.web_search.timeout_ms << "\n";
+
+  os << "\n[weather]\n";
+  os << "enabled = " << (cfg.weather.enabled ? "true" : "false") << "\n";
+  emit_opt(os, "qweather_url", cfg.weather.qweather_url);
+  emit_opt(os, "default_location", cfg.weather.default_location);
+  os << "timeout_ms = " << cfg.weather.timeout_ms << "\n";
+
+  os << "\n[admin]\n";
+  os << "enabled = " << (cfg.admin.enabled ? "true" : "false") << "\n";
+  emit_opt(os, "listen_addr", cfg.admin.listen_addr);
+  os << "listen_port = " << cfg.admin.listen_port << "\n";
+  emit_opt(os, "password", cfg.admin.password);
+
+  const std::string data = os.str();
+  const std::string tmp_path = path + ".tmp";
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    if (error) *error = "open tmp config failed: " + std::string(std::strerror(errno));
+    return false;
+  }
+  ::fchmod(fd, 0600);
+  size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (error) *error = "write tmp config failed: " + std::string(std::strerror(errno));
+      ::close(fd);
+      ::unlink(tmp_path.c_str());
+      return false;
+    }
+    written += static_cast<size_t>(n);
+  }
+  (void)::fsync(fd);
+  ::close(fd);
+  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+    if (error) *error = "rename tmp config failed: " + std::string(std::strerror(errno));
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
   return true;
 }
 

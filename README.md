@@ -231,8 +231,11 @@ xiaoai-lx06.tar.gz
   - AX5 桥接下行强制 `kFlagNotify` 杜绝 64 KB 流控 credit 泄漏 + `256 ms`（`12,288 B`）启动预缓冲 + 固定 `4096 B`（85 ms）整块推流，连续 20+ 秒长回复中途 **0 次 `aplay underrun`**；
   - `Ax5BridgeServer` 区分对端 EOF 与超时并排空过期 backlog，杜绝 Wi-Fi 抖动后的重连错位活锁。
 - **严格资源与成本护栏**：
-  - AX5 实测 `VmRSS ~32–45 MB`，净可用内存 `65–74 MB`，`/data` 剩余 `>= 10 MB`；
+  - AX5 实测 `VmRSS ~32–45 MB`，净可用内存 `65–75 MB`，`/data` 剩余 `>= 10 MB`；
   - 本地 0 ms 拦截音量调节/退出/噪词，按日将 ASR 秒数、LLM Token 与 TTS 字数写入 `/tmp/xiaoai-cascade/usage/YYYY-MM-DD.json`。
+- **可选内嵌极简局域网 Web 控制台（`[admin]`）**：
+  - 零新依赖、单线程 `poll()` 内嵌于 `xiaoai_cascade_server`（增量 < 40 KB，运行内存 < 1 MB，仅绑定 LAN 如 `http://192.168.31.1:8088` + 口令鉴权 + 密钥脱敏 + `0600` 原子写盘）；
+  - 手机浏览器即可一键切换人设（日常助手 / 儿童英语 / 睡前故事，0 秒热生效）、调节 `s32_shift` / `kws_threshold` / `playback_gain`、查看今日用量、最近 20 轮分段耗时与 AX5 实时日志。
 
 ### 级联版编译、部署与黑盒验证
 

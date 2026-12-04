@@ -65,6 +65,7 @@ class Ax5BridgeServer {
   bool SendSayRepeat(const std::string& message);
 
   uint64_t CaptureGeneration() const { return capture_generation_.load(); }
+  bool ClientConnected() const { return client_alive_.load(); }
 
  private:
   struct OutCtrl {

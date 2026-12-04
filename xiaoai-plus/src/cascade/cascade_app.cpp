@@ -54,10 +54,34 @@ CascadeApp::CascadeApp(CascadeConfig cfg,
       vad_(VadConfig{16000,
                      cfg_.conversation.short_silence_ms,
                      cfg_.conversation.long_silence_ms,
-                     cfg_.conversation.max_utterance_seconds * 1000}) {}
+                     cfg_.conversation.max_utterance_seconds * 1000}),
+      hot_playback_gain_(cfg_.tts.playback_gain),
+      hot_idle_seconds_(cfg_.conversation.idle_seconds) {}
 
 CascadeApp::~CascadeApp() {
   Stop();
+}
+
+std::vector<TurnTrace> CascadeApp::RecentTraces() const {
+  std::lock_guard<std::mutex> lock(trace_cb_mu_);
+  return std::vector<TurnTrace>(recent_traces_.begin(), recent_traces_.end());
+}
+
+void CascadeApp::ClearHistory() {
+  if (llm_) llm_->ClearHistory();
+}
+
+void CascadeApp::ApplyHotConfig(float playback_gain, int idle_seconds,
+                                const std::string& system_prompt) {
+  if (playback_gain >= 0.2f && playback_gain <= 5.0f) {
+    hot_playback_gain_.store(playback_gain, std::memory_order_release);
+  }
+  if (idle_seconds >= 3 && idle_seconds <= 300) {
+    hot_idle_seconds_.store(idle_seconds, std::memory_order_release);
+  }
+  if (llm_ && !system_prompt.empty()) {
+    llm_->UpdateSystemPrompt(system_prompt);
+  }
 }
 
 std::chrono::milliseconds CascadeApp::ComputeDrainTimeout(size_t pushed_pcm_bytes) {
@@ -260,7 +284,7 @@ void CascadeApp::AudioFrontLoop() {
         PostEvent(FsmEvent{EventType::kVadEndpoint, cur_turn,
                            vev == VadEvent::kMaxDuration ? "max_duration" : "silence"});
       } else if (!vad_.SpeechDetected() &&
-                 vad_.ElapsedMs() >= cfg_.conversation.idle_seconds * 1000) {
+                 vad_.ElapsedMs() >= hot_idle_seconds_.load(std::memory_order_acquire) * 1000) {
         if (asr_saw_text.load(std::memory_order_relaxed)) {
           spdlog::info("CascadeVAD: turn={} fallback endpoint via ASR text (max_rms={:.1f} floor={:.1f})",
                        cur_turn, vad_.MaxRms(), vad_.NoiseFloorRms());
@@ -550,6 +574,8 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
     std::function<void(const TurnTrace&)> cb;
     {
       std::lock_guard<std::mutex> lock(trace_cb_mu_);
+      recent_traces_.push_back(trace);
+      while (recent_traces_.size() > 20) recent_traces_.pop_front();
       cb = on_turn_trace_;
     }
     if (cb) cb(trace);
@@ -711,7 +737,7 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
           if (!pcm_bytes || len == 0) return true;
 
           std::vector<uint8_t> scaled(pcm_bytes, pcm_bytes + len);
-          ApplyPlaybackGainAndSoftLimit(&scaled, cfg_.tts.playback_gain);
+          ApplyPlaybackGainAndSoftLimit(&scaled, hot_playback_gain_.load(std::memory_order_acquire));
 
           if (!speaking_led_sent.exchange(true)) {
             const int64_t now_ms = NowSteadyMs();

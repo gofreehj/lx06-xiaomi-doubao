@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "cascade/admin_http_server.hpp"
 #include "cascade/cascade_app.hpp"
 #include "cascade/cascade_config.hpp"
 #include "cascade/cost_meter.hpp"
@@ -554,8 +555,8 @@ void TestCascadeAppFsmAndInterrupt() {
     assert(bridge->notify_chunks >= 2);
   }
 
-  // 2) Responding barge-in (< 20ms) + ExitEchoGuard test (wait past 180ms post-playback tail guard)
-  std::this_thread::sleep_for(std::chrono::milliseconds(190));
+  // 2) Responding barge-in (< 20ms) + ExitEchoGuard test (wait past 280ms post-playback tail guard)
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   llm->deltas = {"如果你不需要我了可以说闭嘴，", "我现在继续为你播报很长一段内容。"};
   llm->delay_ms_per_delta = 150;
   llm->deltas_emitted.store(0);
@@ -637,6 +638,85 @@ void TestCostMeter() {
   std::cout << "[PASS] TestCostMeter\n";
 }
 
+// ============================================================================
+// 8. AdminHttpServer (auth, secret masking, atomic 0600 save, restart action)
+// ============================================================================
+void TestAdminHttpServerAndAtomicSave() {
+  const std::string ini = R"(
+[bridge]
+listen_addr = 127.0.0.1
+listen_port = 5100
+[wakeup]
+s32_shift = 12
+kws_threshold = 0.12
+[asr]
+provider = volc_sauc
+api_key = secret_volc_12345678
+[llm]
+provider = openai_sse
+base_url = https://ark.cn-beijing.volces.com/api/v3
+api_key = secret_ark_abcdef99
+model = doubao-seed-2-1-lite-260915
+system_prompt = 原始人设
+[tts]
+provider = volc_bidirection
+api_key = secret_volc_12345678
+voice = zh_female_vv_uranus_bigtts
+playback_gain = 2.2
+[admin]
+enabled = true
+listen_addr = 127.0.0.1
+listen_port = 18088
+password = test_admin_pwd
+)";
+  CascadeConfig cfg;
+  std::string err;
+  assert(ParseCascadeConfigText(ini, &cfg, &err));
+  const std::string tmp_ini = "/tmp/cascade_admin_test.ini";
+  assert(SaveCascadeConfigAtomic(tmp_ini, cfg, &err));
+
+  std::atomic<bool> restart_called{false};
+  AdminHttpServer srv(tmp_ini, cfg, nullptr, nullptr, [&]() { restart_called.store(true); });
+
+  // 1. Unauthorized without token -> 401
+  const std::string r401 = srv.HandleRawHttpForTest("GET /api/config HTTP/1.1\r\nHost: x\r\n\r\n");
+  assert(r401.find("401 Unauthorized") != std::string::npos);
+
+  // 2. GET /api/config with valid token -> 200 and secrets masked (no plaintext key!)
+  const std::string rget = srv.HandleRawHttpForTest(
+      "GET /api/config HTTP/1.1\r\nX-Admin-Token: test_admin_pwd\r\n\r\n");
+  assert(rget.find("200 OK") != std::string::npos);
+  assert(rget.find("secret_ark_abcdef99") == std::string::npos);
+  assert(rget.find("****ef99") != std::string::npos);
+
+  // 3. POST /api/config with masked key + updated prompt & gain -> hot update, secret preserved, 0600 perms
+  const std::string body = R"({"llm":{"system_prompt":"英语陪练","api_key":"****ef99"},"tts":{"playback_gain":2.5}})";
+  const std::string rpost = srv.HandleRawHttpForTest(
+      "POST /api/config HTTP/1.1\r\nX-Admin-Token: test_admin_pwd\r\nContent-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body);
+  assert(rpost.find("200 OK") != std::string::npos);
+  assert(rpost.find("\"restart_required\":false") != std::string::npos);
+
+  struct stat st {};
+  assert(::stat(tmp_ini.c_str(), &st) == 0);
+  assert((st.st_mode & 0777) == 0600);
+
+  CascadeConfig reloaded;
+  assert(LoadCascadeConfig(tmp_ini, &reloaded, &err, /*check_permissions=*/true));
+  assert(reloaded.llm.api_key == "secret_ark_abcdef99");
+  assert(reloaded.llm.system_prompt == "英语陪练");
+  assert(std::fabs(reloaded.tts.playback_gain - 2.5f) < 1e-3f);
+
+  // 4. POST /api/action restart triggers callback
+  const std::string ract = srv.HandleRawHttpForTest(
+      "POST /api/action HTTP/1.1\r\nX-Admin-Token: test_admin_pwd\r\n\r\n{\"action\":\"restart\"}");
+  assert(ract.find("200 OK") != std::string::npos);
+  assert(restart_called.load());
+
+  ::unlink(tmp_ini.c_str());
+  std::cout << "[PASS] TestAdminHttpServerAndAtomicSave\n";
+}
+
 }  // namespace
 
 int main() {
@@ -647,6 +727,7 @@ int main() {
   TestPcmResampler();
   TestCascadeAppFsmAndInterrupt();
   TestCostMeter();
+  TestAdminHttpServerAndAtomicSave();
   std::cout << "ALL CASCADE OFFLINE TESTS PASSED!\n";
   return 0;
 }

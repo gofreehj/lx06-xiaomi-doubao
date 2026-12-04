@@ -35,6 +35,7 @@ class OpenAiSseLlm final : public LlmProvider {
                        ToolStartCallback on_tool_start = nullptr) override;
 
   void ClearHistory() override;
+  void UpdateSystemPrompt(const std::string& prompt) override;
 
   // Exposed for unit tests: builds the chat/completions request JSON body.
   nlohmann::json BuildRequestBody(const std::string& user_text) const;

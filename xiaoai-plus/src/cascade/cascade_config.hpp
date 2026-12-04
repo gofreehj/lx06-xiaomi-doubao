@@ -102,6 +102,13 @@ struct WeatherConfig {
   int timeout_ms{5000};
 };
 
+struct AdminConfig {
+  bool enabled{false};
+  std::string listen_addr{"192.168.31.1"};
+  int listen_port{8088};
+  std::string password;
+};
+
 struct CascadeConfig {
   BridgeConfig bridge;
   WakeupConfig wakeup;
@@ -111,12 +118,19 @@ struct CascadeConfig {
   TtsConfig tts;
   WebSearchConfig web_search;
   WeatherConfig weather;
+  AdminConfig admin;
 };
 
 // Loads and validates cascade.ini.
 // When check_permissions is true, enforces regular file, owner == euid or root, and mode & 0077 == 0.
 bool LoadCascadeConfig(const std::string& path, CascadeConfig* out, std::string* error,
                        bool check_permissions = true);
+
+// Atomically writes CascadeConfig to disk with 0600 permissions (tmp -> fsync -> rename).
+bool SaveCascadeConfigAtomic(const std::string& path, const CascadeConfig& cfg, std::string* error);
+
+// Masks a secret string for safe UI display (e.g. "****8b34").
+std::string MaskSecret(const std::string& secret);
 
 // Parses INI text directly (useful for unit tests).
 bool ParseCascadeConfigText(const std::string& ini_text, CascadeConfig* out, std::string* error);

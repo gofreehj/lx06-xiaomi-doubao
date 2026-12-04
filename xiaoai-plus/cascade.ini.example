@@ -105,3 +105,10 @@ enabled = false
 qweather_url = https://your-host.re.qweatherapi.com/v7/weather/3d?key=YOUR_QWEATHER_KEY
 default_location = 117.199,39.0851
 timeout_ms = 5000
+
+# --- 可选：内嵌极简局域网 Web 管理控制台（仅绑定 LAN，零新依赖，<1MB 内存） ---
+[admin]
+enabled = false
+listen_addr = 192.168.31.1
+listen_port = 8088
+password = change_me_admin_pwd

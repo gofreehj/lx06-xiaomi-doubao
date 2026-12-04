@@ -53,6 +53,7 @@ set(XIAOAI_CASCADE_OFFLINE_SOURCES
   src/cascade/sentence_splitter.cpp
   src/cascade/local_intent.cpp
   src/cascade/cascade_app.cpp
+  src/cascade/admin_http_server.cpp
   src/audio/kws_preprocess.cpp
 )
 

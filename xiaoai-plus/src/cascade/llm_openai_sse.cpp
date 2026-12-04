@@ -58,6 +58,11 @@ void OpenAiSseLlm::ClearHistory() {
   history_.clear();
 }
 
+void OpenAiSseLlm::UpdateSystemPrompt(const std::string& prompt) {
+  std::lock_guard<std::mutex> lock(mu_);
+  llm_cfg_.system_prompt = prompt;
+}
+
 void OpenAiSseLlm::PruneHistoryLocked() {
   const auto now = std::chrono::steady_clock::now();
   if (!history_.empty() && last_turn_at_.time_since_epoch().count() > 0) {
@@ -84,8 +89,13 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
   nlohmann::json messages = nlohmann::json::array();
   const bool ws_on = (web_search_ && web_search_->Enabled());
   const bool wt_on = (weather_ && weather_->Enabled());
-  if (!llm_cfg_.system_prompt.empty()) {
-    std::string sys = llm_cfg_.system_prompt;
+  std::string sys_prompt;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    sys_prompt = llm_cfg_.system_prompt;
+  }
+  if (!sys_prompt.empty()) {
+    std::string sys = sys_prompt;
     if (wt_on) {
       sys += "仅当用户询问天气或气温预报时调用get_weather工具。";
     }

@@ -40,6 +40,8 @@ class LlmProvider {
                                ToolStartCallback on_tool_start = nullptr) = 0;
 
   virtual void ClearHistory() = 0;
+
+  virtual void UpdateSystemPrompt(const std::string&) {}
 };
 
 }  // namespace xiaoai_plus::cascade
