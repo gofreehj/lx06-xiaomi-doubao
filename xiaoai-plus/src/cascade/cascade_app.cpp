@@ -344,8 +344,8 @@ void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
                                     std::memory_order_release);
       }
     } else {
-      // Short post-playback tail guard (180ms) prevents room reverb from triggering empty ASR.
-      listen_mute_until_ms_.store(NowSteadyMs() + 180, std::memory_order_release);
+      // Short post-playback tail guard (280ms) prevents room reverb from triggering empty ASR.
+      listen_mute_until_ms_.store(NowSteadyMs() + 280, std::memory_order_release);
     }
   }
   spdlog::info("CascadeFSM: {} -> LISTENING turn={} cue={} ({})",

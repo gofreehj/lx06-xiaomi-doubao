@@ -18,7 +18,7 @@ struct VadConfig {
   int long_silence_ms{650};
   int max_utterance_ms{15000};
   int min_speech_ms{200};
-  float min_speech_rms{110.0f};
+  float min_speech_rms{165.0f};
   float speech_multiplier{2.2f};
   float silence_multiplier{1.5f};
 };
