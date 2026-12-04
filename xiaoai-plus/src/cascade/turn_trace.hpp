@@ -11,6 +11,8 @@ namespace xiaoai_plus::cascade {
 // logs and the host black-box integration benchmark (cascade_e2e_bench).
 struct TurnTrace {
   uint64_t turn_id{0};
+  uint64_t wake_id{0};
+  uint32_t turn_in_wake{0};
   bool ok{false};
   bool cancelled{false};
   bool local_bypassed{false};
@@ -47,6 +49,8 @@ struct TurnTrace {
   nlohmann::json ToJson() const {
     return {
         {"turn_id", turn_id},
+        {"wake_id", wake_id},
+        {"turn_in_wake", turn_in_wake},
         {"ok", ok},
         {"cancelled", cancelled},
         {"local_bypassed", local_bypassed},

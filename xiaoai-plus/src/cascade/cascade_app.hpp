@@ -163,6 +163,8 @@ class CascadeApp {
 
   struct PipelineJob {
     uint64_t turn_id{0};
+    uint64_t wake_id{0};
+    uint32_t turn_in_wake{0};
     std::shared_ptr<TurnCancelToken> cancel;
     bool asr_session_started{false};
   };
@@ -195,6 +197,8 @@ class CascadeApp {
   std::atomic<bool> running_{false};
   std::atomic<CascadeState> state_{CascadeState::kIdle};
   std::atomic<uint64_t> turn_id_{0};
+  std::atomic<uint64_t> wake_id_{0};
+  std::atomic<uint32_t> turn_in_wake_{0};
   std::atomic<int64_t> listen_mute_until_ms_{0};
   std::atomic<bool> asr_session_ready_{false};
   std::atomic<uint64_t> active_asr_turn_id_{0};

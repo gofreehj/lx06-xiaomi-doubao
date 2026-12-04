@@ -360,7 +360,7 @@ async function loadTurns(){
   const box=document.getElementById('turnsBox');
   if(!d.turns||!d.turns.length){box.textContent='暂无对话记录';}
   else{
-    box.innerHTML=d.turns.slice().reverse().map(t=>`<div class="turn"><div class="q">#${t.turn_id} ${esc(t.asr_text||'(空)')}</div><div class="a">${esc(t.llm_text||t.local_intent||t.error||'')}</div><div class="m">ASR ${t.asr_final_ms}ms | R0 ${t.llm_r0_ttft_ms}ms | Tool ${t.tool_name||'none'}(${t.tool_ms}ms) | 1stPCM ${t.e2e_first_pcm_ms}ms | PCM ${t.audio_duration_ms}ms</div></div>`).join('');
+    box.innerHTML=d.turns.slice().reverse().map(t=>`<div class="turn"><div class="q">${t.wake_id?`[W${t.wake_id}.${t.turn_in_wake||1}] `:''}#${t.turn_id} ${esc(t.asr_text||'(空)')}</div><div class="a">${esc(t.llm_text||t.local_intent||t.error||'')}</div><div class="m">ASR ${t.asr_final_ms}ms | R0 ${t.llm_r0_ttft_ms}ms | Tool ${t.tool_name||'none'}(${t.tool_ms}ms) | 1stPCM ${t.e2e_first_pcm_ms}ms | PCM ${t.audio_duration_ms}ms</div></div>`).join('');
   }
   document.getElementById('logBox').textContent=d.logs||'';
 }

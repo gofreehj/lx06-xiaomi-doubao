@@ -329,6 +329,11 @@ void CascadeApp::EnterIdleLocked(const char* reason) {
 void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
   const CascadeState prev = state_.load(std::memory_order_acquire);
   const uint64_t new_turn = turn_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  uint64_t cur_wake = wake_id_.load(std::memory_order_acquire);
+  if (prev == CascadeState::kIdle || prev == CascadeState::kYielded || play_wake_cue || cur_wake == 0) {
+    cur_wake = wake_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    turn_in_wake_.store(0, std::memory_order_release);
+  }
   CancelActiveTurnLocked();
   active_cancel_ = std::make_shared<TurnCancelToken>();
   asr_session_ready_.store(false, std::memory_order_release);
@@ -372,8 +377,9 @@ void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
       listen_mute_until_ms_.store(NowSteadyMs() + 280, std::memory_order_release);
     }
   }
-  spdlog::info("CascadeFSM: {} -> LISTENING turn={} cue={} ({})",
-               CascadeStateName(prev), new_turn, play_wake_cue, reason);
+  spdlog::info("CascadeFSM: {} -> LISTENING wake={} turn={} cue={} ({})",
+               CascadeStateName(prev), wake_id_.load(std::memory_order_acquire),
+               new_turn, play_wake_cue, reason);
 }
 
 void CascadeApp::EnterRespondingLocked(const char* reason) {
@@ -385,8 +391,13 @@ void CascadeApp::EnterRespondingLocked(const char* reason) {
   if (kws_) kws_->SetExitWordsEnabled(true, false);
   if (bridge_) bridge_->SendLedMode(device::LedMode::kThink);
 
+  const uint64_t cur_wake = wake_id_.load(std::memory_order_acquire);
+  const uint32_t cur_seq = turn_in_wake_.fetch_add(1, std::memory_order_acq_rel) + 1;
+
   PipelineJob job;
   job.turn_id = cur_turn;
+  job.wake_id = cur_wake;
+  job.turn_in_wake = cur_seq;
   job.cancel = active_cancel_;
   job.asr_session_started = asr_session_ready_.load(std::memory_order_acquire);
   {
@@ -568,6 +579,8 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   const int64_t t_turn_start = NowSteadyMs();
   TurnTrace trace;
   trace.turn_id = job.turn_id;
+  trace.wake_id = job.wake_id;
+  trace.turn_in_wake = job.turn_in_wake;
 
   auto emit_trace = [&]() {
     trace.turn_total_ms = NowSteadyMs() - t_turn_start;
@@ -896,9 +909,9 @@ void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
   trace.ok = llm_res.ok && tts_ok && (total_bytes > 0);
   emit_trace();
   spdlog::info(
-      "CascadeTrace: turn={} asr={}ms r0_ttft={}ms tool={}({}ms) clause={}ms tts_conn={}ms "
+      "CascadeTrace: wake={}.{} turn={} asr={}ms r0_ttft={}ms tool={}({}ms) clause={}ms tts_conn={}ms "
       "tts_wait={}ms tts_1st={}ms e2e_1st={}ms pcm={}ms",
-      trace.turn_id, trace.asr_final_ms, trace.llm_r0_ttft_ms,
+      trace.wake_id, trace.turn_in_wake, trace.turn_id, trace.asr_final_ms, trace.llm_r0_ttft_ms,
       trace.tool_name.empty() ? "none" : trace.tool_name, trace.tool_ms,
       trace.ClauseWaitMs(), trace.tts_connect_ms, trace.tts_exposed_wait_ms,
       trace.tts_synth_first_ms, trace.tts_first_pcm_ms, trace.AudioDurationMs());
