@@ -21,10 +21,9 @@
 #include "common/log.hpp"
 #include "audio/kws_preprocess.hpp"
 #include "app/conversation_policy.hpp"
+#include "device/device_control.hpp"
 
 #include "wakeup/kws_zipformer.hpp"
-
-extern char** environ;
 
 namespace xiaoai_plus::app {
 
@@ -32,133 +31,10 @@ namespace {
 
 const auto kLog = xiaoai_plus::GetLogger("app");
 
-void PauseMphelperBounded() {
-  pid_t pid = -1;
-  char arg0[] = "mphelper";
-  char arg1[] = "pause";
-  char* argv[] = {arg0, arg1, nullptr};
-  const int rc = posix_spawn(&pid, "/usr/bin/mphelper", nullptr, nullptr, argv, environ);
-  if (rc != 0 || pid <= 0) { kLog->warn("mphelper pause spawn failed"); return; }
-  for (int i = 0; i < 20; ++i) {
-    int status = 0;
-    const pid_t result = waitpid(pid, &status, WNOHANG);
-    if (result == pid || result < 0) return;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  kill(pid, SIGKILL);
-  bool reaped = false;
-  for (int i = 0; i < 20; ++i) {
-    const pid_t result = waitpid(pid, nullptr, WNOHANG);
-    if (result == pid || result < 0) { reaped = true; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
-  kLog->warn("mphelper pause exceeded 1s; killed={}, reaped={}", true, reaped);
-}
-
-enum class LedMode { kOff = 0, kListen = 1, kThink = 2, kSpeak = 3 };
-
-class ListeningLed {
- public:
-  static void SetMode(LedMode mode, bool send_command = true) {
-    std::lock_guard<std::mutex> lock(mu_);
-    desired_ = mode;
-    if (!send_command) {
-      applied_ = mode;
-      return;
-    }
-    if (applied_ == desired_ || worker_running_) return;
-    worker_running_ = true;
-    std::thread([]() {
-      while (true) {
-        LedMode prev = LedMode::kOff;
-        LedMode target = LedMode::kOff;
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          if (applied_ == desired_) {
-            worker_running_ = false;
-            return;
-          }
-          prev = applied_;
-          target = desired_;
-          applied_ = target;
-        }
-        auto shut = [](int l) {
-          char cmd[64];
-          std::snprintf(cmd, sizeof(cmd), "ubus -t 1 call led shut '{\"L\":%d}' >/dev/null 2>&1", l);
-          (void)std::system(cmd);
-        };
-        auto show = [](int l) {
-          char cmd[64];
-          std::snprintf(cmd, sizeof(cmd), "ubus -t 1 call led show '{\"L\":%d}' >/dev/null 2>&1", l);
-          (void)std::system(cmd);
-        };
-        if (target == LedMode::kOff) {
-          shut(1);
-          shut(2);
-          shut(3);
-        } else {
-          if (prev != LedMode::kOff && prev != target) shut(static_cast<int>(prev));
-          show(static_cast<int>(target));
-        }
-      }
-    }).detach();
-  }
-
-  static void NativeTakeover() {
-    std::lock_guard<std::mutex> lock(mu_);
-    const bool shut_2 = (applied_ == LedMode::kThink || desired_ == LedMode::kThink);
-    const bool shut_3 = (applied_ == LedMode::kSpeak || desired_ == LedMode::kSpeak);
-    desired_ = LedMode::kOff;
-    applied_ = LedMode::kOff;
-    if (shut_2 || shut_3) {
-      std::thread([shut_2, shut_3]() {
-        if (shut_2) (void)std::system("ubus -t 1 call led shut '{\"L\":2}' >/dev/null 2>&1");
-        if (shut_3) (void)std::system("ubus -t 1 call led shut '{\"L\":3}' >/dev/null 2>&1");
-      }).detach();
-    }
-  }
-
- private:
-  static inline std::mutex mu_;
-  static inline LedMode desired_{LedMode::kOff};
-  static inline LedMode applied_{LedMode::kOff};
-  static inline bool worker_running_{false};
-};
-
-bool SayRepeatBounded(const std::string& message) {
-  pid_t pid=-1;
-  char executable[]="/bin/sh";
-  char script[]="/usr/sbin/tts_play.sh";
-  char* argv[]={executable,script,const_cast<char*>(message.c_str()),nullptr};
-  posix_spawnattr_t attr;
-  if(posix_spawnattr_init(&attr)!=0)return false;
-  (void)posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
-  (void)posix_spawnattr_setpgroup(&attr,0);
-  const int rc=posix_spawn(&pid,executable,nullptr,&attr,argv,environ);
-  posix_spawnattr_destroy(&attr);
-  if(rc || pid<=0) {kLog->warn("repeat speech spawn failed");return true;}
-  bool reaped=false;
-  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
-  while(std::chrono::steady_clock::now()<deadline) {
-    int status=0;const pid_t result=waitpid(pid,&status,WNOHANG);
-    if(result==pid || (result<0 && errno==ECHILD))reaped=true;
-    if(reaped && kill(-pid,0)!=0 && errno==ESRCH) {
-      kLog->info("repeat speech group finished");return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  // Kill only the private process group created for this feedback. Do not
-  // leave a background descendant audible after suppression is released.
-  if(kill(-pid,0)==0)(void)kill(-pid,SIGKILL);
-  kLog->warn("repeat speech killed at bound");
-  for(int i=0;i<50;++i) {
-    if(!reaped) {const auto result=waitpid(pid,nullptr,WNOHANG);if(result==pid || (result<0 && errno==ECHILD))reaped=true;}
-    if(reaped && kill(-pid,0)!=0 && errno==ESRCH)return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  kLog->warn("repeat speech exceeded bounded wait");
-  return false;
-}
+using device::LedMode;
+using device::ListeningLed;
+using device::PauseMphelperBounded;
+using device::SayRepeatBounded;
 
 constexpr int kMinTriggerIntervalMs = 800;
 
@@ -335,20 +211,25 @@ App::App(config::Config cfg, bool kws_only, bool trial_once, bool kws_diagnostic
   capture_cfg.buffer_size = 4320;  // 90 ms @ 48 kHz -> 1440 frames (90 ms) @ 16 kHz
   capture_cfg.period_size = 768;   // 16 ms @ 48 kHz (2x LX06 dsnoop period_size 384)
 
-  recorder_ = std::make_unique<audio::ArecordRecorder>(capture_cfg);
+  if (IsBridgeServer()) {
+    bridge_server_ = std::make_unique<bridge::Ax5BridgeServer>(
+        cfg_.bridge, cfg_.wakeup, cfg_.stop_key, cfg_.budget.output_queue_frames);
+  } else {
+    recorder_ = std::make_unique<audio::ArecordRecorder>(capture_cfg);
+  }
   if (kws_diagnostics_) {
     kws_stats_ = std::make_unique<audio::KwsDiagnostics>(cfg_.audio.channels);
   }
 
   // Cloud TTS is 24 kHz mono S16LE; capture/KWS remain 16 kHz, 4-ch S32LE.
   config::Audio player_audio = config::MakeTtsPlaybackAudio(cfg_.audio);
-  if (!kws_only_) {
+  if (!kws_only_ && !IsBridgeServer()) {
     player_ = std::make_unique<audio::AplayPlayer>(player_audio, cfg_.budget.output_queue_frames);
   }
 
   // NS/AGC/AEC run on mono audio for uplink audio processing.
   aec_ = std::make_unique<dsp::AecWebrtc>(cfg_.audio.sample_rate, 1);
-  if (cfg_.audio.channels >= 4) {
+  if (cfg_.audio.channels >= 4 && !IsBridgeServer()) {
     // Linear subband AEC dedicated to KWS during loud playback: cancels speaker echo
     // using real hardware loopback (ch7 on LX06) without attenuating overlapping wake words.
     kws_aec_ = std::make_unique<audio::SubbandAec>();
@@ -378,10 +259,10 @@ App::App(config::Config cfg, bool kws_only, bool trial_once, bool kws_diagnostic
       [this](const std::string& keyword) {
         if(rephrase_speaking_.load())return false;
         if(barge_capture_ && !capture_healthy_.load())return false;
-        if (native_wake_monitor_ && native_wake_monitor_->Blocked()) return false;
+        if (NativeBlocked()) return false;
         return gate_->TryWakeup(keyword);
       });
-  if (!kws_only_) {
+  if (!kws_only_ && !IsBridgeServer()) {
     native_wake_monitor_ = std::make_unique<NativeWakeMonitor>([this] { OnNativeWake(); });
   }
 
@@ -468,6 +349,34 @@ App::App(config::Config cfg, bool kws_only, bool trial_once, bool kws_diagnostic
   }
 
 
+  if (bridge_server_) {
+    bridge_server_->SetOnAudioUp(
+        [this](const std::vector<uint8_t>& pcm_3ch, const audio::CaptureStamp& stamp,
+               bool ref_playing) { OnBridgeAudioUp(pcm_3ch, stamp, ref_playing); });
+    bridge_server_->SetOnNativeWake([this]() { OnNativeWake(); });
+    bridge_server_->SetOnStopKey([this]() { OnStopKey(); });
+    bridge_server_->SetOnClientDisconnect([this]() { EndLocalConversation("bridge_disconnect"); });
+    if (cfg_.conversation.ordinary_barge_in) {
+      bridge_server_->SetOnScopedChunkProcessed(
+          [this](uint64_t generation, audio::AplayPlayer::ChunkResult result) {
+            std::lock_guard<std::recursive_mutex> fence(transport_effect_mu_);
+            {
+              std::lock_guard<std::mutex> lock(barge_mu_);
+              if (generation != playback_owner_generation_ ||
+                  result == audio::AplayPlayer::ChunkResult::kCanceled)
+                return;
+            }
+            OnPlaybackChunkProcessed(result == audio::AplayPlayer::ChunkResult::kWritten);
+            MaybeConfirmFreshPlaybackDrained();
+          });
+    } else {
+      bridge_server_->SetOnChunkProcessed(
+          [this](bool success) { OnPlaybackChunkProcessed(success); });
+    }
+    bridge_server_->SetOnWriteProgress([this]() {
+      if (gate_) gate_->NoteAiProgress();
+    });
+  }
   if (player_) {
     if(cfg_.conversation.ordinary_barge_in) {
       player_->SetOnScopedChunkProcessed([this](uint64_t generation,audio::AplayPlayer::ChunkResult result) {
@@ -505,8 +414,8 @@ void App::EndLocalConversation(const char* reason) {
 }
 void App::AfterDisarm(const std::string& reason) {
     const bool native_takeover = (reason == "native_wake" || reason == "native_xiaoai_active" || reason == "native_xiaoai_wake");
-    if (native_takeover) ListeningLed::NativeTakeover();
-    else ListeningLed::SetMode(LedMode::kOff);
+    if (native_takeover) LedNativeTakeover();
+    else SetLed(LedMode::kOff);
     if(reason=="local_kws_exit" || reason=="user_exit" ||
        (cfg_.wakeup.spoken_cues && (reason=="timeout" || reason=="absolute_timeout")))
       InterruptPlayback(audio::SessionCue::kExit);
@@ -1025,10 +934,60 @@ void App::MaybeConfirmFreshPlaybackDrained() {
   kLog->info("fresh audible turn drained transport={} input={}; next near-end uses new transport with same identity",envelope.transport(),envelope.input());
 }
 
+bool App::NativeBlocked() const {
+  if (bridge_server_) return bridge_server_->NativeBlocked();
+  return native_wake_monitor_ && native_wake_monitor_->Blocked();
+}
+
+void App::SetLed(device::LedMode mode) {
+  if (bridge_server_) bridge_server_->SendLedMode(mode);
+  else ListeningLed::SetMode(mode);
+}
+
+void App::LedNativeTakeover() {
+  if (bridge_server_) bridge_server_->SendLedNativeTakeover();
+  else ListeningLed::NativeTakeover();
+}
+
+void App::PauseNativeMedia() {
+  if (bridge_server_) bridge_server_->SendMphelperPause();
+  else PauseMphelperBounded();
+}
+
+bool App::SayRepeatFeedback(const std::string& msg) {
+  if (bridge_server_) return bridge_server_->SendSayRepeat(msg);
+  return SayRepeatBounded(msg);
+}
+
+uint64_t App::ActivePlayerGeneration() const {
+  if (bridge_server_) return bridge_server_->PlayerGeneration();
+  return player_ ? player_->Generation() : 0;
+}
+
+bool App::ActivePlayerPlay(const std::vector<uint8_t>& chunk, uint64_t gen, bool notify) {
+  if (bridge_server_) return bridge_server_->Play(chunk, gen, notify);
+  return player_ && player_->Play(chunk, gen, notify);
+}
+
+bool App::ActivePlayerInterrupt(uint64_t gen) {
+  if (bridge_server_) return bridge_server_->Interrupt(gen);
+  return player_ && player_->Interrupt(gen);
+}
+
+void App::ActivePlayerInterrupt() {
+  if (bridge_server_) bridge_server_->Interrupt();
+  else if (player_) player_->Interrupt();
+}
+
+bool App::ActivePlayerDrain(uint64_t gen, std::chrono::milliseconds timeout) {
+  if (bridge_server_) return bridge_server_->Drain(gen, timeout);
+  return player_ && player_->Drain(gen, timeout);
+}
+
 App::~App() { Stop(); }
 
 bool App::Run() {
-  if (!kws_only_) {
+  if (!kws_only_ && !IsBridgeServer()) {
     if (!volume_.Initialize()) kLog->warn("shared volume initialization failed");
     kLog->info("playback pcm={} gain={} shared_volume={}", cfg_.audio.output_device,
                cfg_.audio.playback_gain, audio::VolumeControl::Read());
@@ -1076,18 +1035,27 @@ bool App::Run() {
     if (player_) player_->Close();
     return false;
   }
-  StartKwsConsumer();
-  if (!StartRecorder()) {
-    kLog->error("app start failed: recorder start");
-    running_.store(false);
-    if (client_) client_->Stop();
-    if (player_) player_->Close();
-    return false;
-  }
-  if (!kws_only_) {
-    stop_key_ = std::make_unique<input::StopKey>(cfg_.stop_key.device, cfg_.stop_key.key_code,
-                                               [this] { OnStopKey(); });
-    if (!stop_key_->Start()) kLog->warn("stop key unavailable; verify input mapping");
+  if (bridge_server_) {
+    if (!bridge_server_->Start()) {
+      kLog->error("app start failed: bridge server start");
+      running_.store(false);
+      if (client_) client_->Stop();
+      return false;
+    }
+  } else {
+    StartKwsConsumer();
+    if (!StartRecorder()) {
+      kLog->error("app start failed: recorder start");
+      running_.store(false);
+      if (client_) client_->Stop();
+      if (player_) player_->Close();
+      return false;
+    }
+    if (!kws_only_) {
+      stop_key_ = std::make_unique<input::StopKey>(cfg_.stop_key.device, cfg_.stop_key.key_code,
+                                                 [this] { OnStopKey(); });
+      if (!stop_key_->Start()) kLog->warn("stop key unavailable; verify input mapping");
+    }
   }
   kLog->info("app components started");
 
@@ -1105,8 +1073,8 @@ bool App::Run() {
 
 void App::Stop() {
   if(stopping_.exchange(true))return;
-  ListeningLed::SetMode(LedMode::kOff);
-  if (!kws_only_ && running_.load()) (void)volume_.Snapshot();
+  SetLed(LedMode::kOff);
+  if (!kws_only_ && !IsBridgeServer() && running_.load()) (void)volume_.Snapshot();
   kLog->info("app stopping");
   running_.store(false);
   kws_accepting_.store(false);
@@ -1141,6 +1109,7 @@ void App::Stop() {
   }
   playback_cv_.notify_all();
   if (playback_thread_.joinable()) playback_thread_.join();
+  if (bridge_server_) bridge_server_->Stop();
   if (recorder_) recorder_->Stop();
   if(kws_consumer_thread_.joinable())kws_consumer_thread_.join();
   // Recorder and the ordinary KWS consumer are joined before closing the
@@ -1417,14 +1386,42 @@ void App::OnInputAudio(const std::vector<uint8_t>& chunk) {
       }
     }
   }
+  if (kws_stats_) {
+    kws_stats_->RecordDuration(audio::KwsDiagnostics::Stage::kDownmix,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - downmix_start).count());
+  }
+  ProcessPreparedAudio(ref_playing);
+}
+
+void App::OnBridgeAudioUp(const std::vector<uint8_t>& pcm_3ch,
+                          const audio::CaptureStamp& stamp, bool ref_playing) {
+  current_capture_stamp_ = stamp;
+  constexpr size_t kFrameBytes = sizeof(int16_t) * 3;
+  if (pcm_3ch.empty() || pcm_3ch.size() % kFrameBytes != 0) return;
+  const size_t n_frames = pcm_3ch.size() / kFrameBytes;
+  const auto* in = reinterpret_cast<const int16_t*>(pcm_3ch.data());
+
+  kws_mono_buf_.resize(n_frames * sizeof(int16_t));
+  capture_mono_buf_.resize(n_frames * sizeof(int16_t));
+  reverse_ref_buf_.resize(n_frames * sizeof(int16_t));
+  auto* kws_out = reinterpret_cast<int16_t*>(kws_mono_buf_.data());
+  auto* cap_out = reinterpret_cast<int16_t*>(capture_mono_buf_.data());
+  auto* ref_out = reinterpret_cast<int16_t*>(reverse_ref_buf_.data());
+  for (size_t i = 0; i < n_frames; ++i) {
+    kws_out[i] = in[i * 3 + 0];
+    cap_out[i] = in[i * 3 + 1];
+    ref_out[i] = in[i * 3 + 2];
+  }
+  ProcessPreparedAudio(ref_playing);
+}
+
+void App::ProcessPreparedAudio(bool /*ref_playing*/) {
   if (cfg_.wakeup.kws_agc) {
     kws_agc_.Process(reinterpret_cast<int16_t*>(kws_mono_buf_.data()),
                      kws_mono_buf_.size() / sizeof(int16_t));
   }
   if (kws_stats_) {
-    kws_stats_->RecordDuration(audio::KwsDiagnostics::Stage::kDownmix,
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - downmix_start).count());
     kws_stats_->ObserveKwsMonoS16(reinterpret_cast<const int16_t*>(kws_mono_buf_.data()),
                                   kws_mono_buf_.size() / sizeof(int16_t));
   }
@@ -1442,7 +1439,7 @@ void App::OnInputAudio(const std::vector<uint8_t>& chunk) {
     EnqueueKws(kws_mono_buf_,current_capture_stamp_);
   } else if(kws_listener_) {
     const auto kws_start=std::chrono::steady_clock::now();
-    if(!rephrase_speaking_.load() && (!native_wake_monitor_ || !native_wake_monitor_->Blocked()))
+    if(!rephrase_speaking_.load() && !NativeBlocked())
       kws_listener_->AcceptPcm(kws_mono_buf_);
     if(kws_stats_)kws_stats_->RecordDuration(audio::KwsDiagnostics::Stage::kKws,
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-kws_start).count());
@@ -1451,7 +1448,7 @@ void App::OnInputAudio(const std::vector<uint8_t>& chunk) {
     LogKwsDiagnostics();last_kws_diag_log_=std::chrono::steady_clock::now();
   }
   if (!gate_ || gate_->step() != wakeup::Step::kActive) return;
-  if (native_wake_monitor_ && native_wake_monitor_->Blocked()) return;
+  if (NativeBlocked()) return;
   if(barge_capture_ && (!capture_healthy_.load() || !legacy_effects_live_.load()))return;
   const bool ready_now = session_ready_.load();
   const bool prebuffer_now = !ready_now && !cfg_.memory.enabled;
@@ -1577,7 +1574,7 @@ void App::CheckSmartTurn() {
   if(ShouldCommitTurn(smart_turn_text_,quiet,cfg_.conversation.smart_turn_complete_ms,
       cfg_.conversation.smart_turn_open_ms) && client_->CommitUserTurn()) {
     smart_turn_sent_=true;smart_turn_quiet_ms_=quiet;
-    ListeningLed::SetMode(LedMode::kThink);
+    SetLed(LedMode::kThink);
   }
 }
 
@@ -1609,8 +1606,8 @@ void App::LogKwsDiagnostics() {
 
 void App::OnAudio(const std::vector<uint8_t>& chunk) {
   if (memory_switching_.load() || cue_requested_.load()!=audio::SessionCue::kNone) return;
-  if (!player_ || !gate_ || gate_->step() != wakeup::Step::kActive ||
-      (native_wake_monitor_ && native_wake_monitor_->Blocked())) {
+  if ((!player_ && !bridge_server_) || !gate_ || gate_->step() != wakeup::Step::kActive ||
+      NativeBlocked()) {
     return;
   }
   if (gate_) gate_->NoteAiProgress();
@@ -1623,19 +1620,18 @@ void App::OnAudio(const std::vector<uint8_t>& chunk) {
   const float gain = cfg_.audio.playback_gain;
   const bool need_gain = !(gain >= 0.999f && gain <= 1.001f);
 
-  const uint64_t generation=player_->Generation();
+  const uint64_t generation = ActivePlayerGeneration();
   if(barge_capture_) {std::lock_guard<std::mutex> lock(barge_mu_);playback_owner_generation_=generation;}
   bool played;
   if (need_gain) {
     std::vector<uint8_t> amplified = chunk;
     ScalePcmS16InPlace(&amplified, gain);
-    played = player_->Play(amplified,generation);
+    played = ActivePlayerPlay(amplified, generation);
   } else {
-    played = player_->Play(chunk,generation);
+    played = ActivePlayerPlay(chunk, generation);
   }
 
-  if (gate_->step() != wakeup::Step::kActive ||
-      (native_wake_monitor_ && native_wake_monitor_->Blocked())) {
+  if (gate_->step() != wakeup::Step::kActive || NativeBlocked()) {
         InterruptPlayback();
   }
 
@@ -1733,7 +1729,7 @@ void App::OnSetAiSpeaking(bool is_speaking) {
     gate_->SetAiSpeaking(gate_speaking);
   }
   if (gate_speaking) {
-    ListeningLed::SetMode(LedMode::kSpeak);
+    SetLed(LedMode::kSpeak);
   }
   if (!gate_speaking && client_) client_->SetPlaybackActive(false);
   if (!is_speaking) {
@@ -1753,12 +1749,17 @@ void App::OnAsrFinal(const std::string& text) {
   if (gate_ && gate_->step() == wakeup::Step::kActive) {
     gate_->SetUserTurnOpen(false);
     gate_->RefreshTimeout();
-    if (!MatchedExitCommand(text)) ListeningLed::SetMode(LedMode::kThink);
+    if (!MatchedExitCommand(text)) SetLed(LedMode::kThink);
     const int direction = audio::VolumeControl::Command(text);
     if (direction) {
-      const bool applied = volume_.Adjust(direction);
-      kLog->info("volume command direction={} applied={} shared_volume={}",
-          direction, applied, audio::VolumeControl::Read());
+      if (bridge_server_) {
+        bridge_server_->SendVolumeAdjust(direction);
+        kLog->info("remote volume command direction={}", direction);
+      } else {
+        const bool applied = volume_.Adjust(direction);
+        kLog->info("volume command direction={} applied={} shared_volume={}",
+            direction, applied, audio::VolumeControl::Read());
+      }
     }
   }
   if (const char* command = gate_ && gate_->step()==wakeup::Step::kActive ? MatchedExitCommand(text) : nullptr) {
@@ -1913,7 +1914,7 @@ void App::OnWakeInterrupt(const std::string&,const KwsTicket& ticket) {
   }
   UplinkLevelEvent(0);
   InterruptPlayback(audio::SessionCue::kListen);
-  ListeningLed::SetMode(LedMode::kListen);
+  SetLed(LedMode::kListen);
   if(gate_) {
     gate_->SetAiSpeaking(false);
     gate_->RefreshTimeout();
@@ -1939,7 +1940,7 @@ void App::MaybeStartNextTurnWindow() {
   if (ready && gate_ && gate_->step() == wakeup::Step::kActive) {
     UplinkLevelEvent(0);
     gate_->RefreshTimeout();
-    ListeningLed::SetMode(LedMode::kListen);
+    SetLed(LedMode::kListen);
     kLog->info("ready for next user turn; idle_window_seconds={}",
                cfg_.conversation.idle_seconds);
   }
@@ -1984,7 +1985,7 @@ void App::OnArm(const std::string& reason,const KwsTicket& ticket) {
   if(!ticket)InvalidateKws();
   exit_echo_guard_.Reset();
   kLog->info("gate armed: {}", reason);
-  if (native_wake_monitor_ && native_wake_monitor_->Blocked()) {
+  if (NativeBlocked()) {
     if (gate_) gate_->Disarm("native_xiaoai_active");
     return;
   }
@@ -1996,7 +1997,7 @@ void App::OnArm(const std::string& reason,const KwsTicket& ticket) {
   {std::lock_guard<std::mutex> lock(wake_audio_mu_); wake_audio_buf_.clear();}
   identity_pending_.store(cfg_.memory.enabled);
   InterruptPlayback(audio::SessionCue::kWake);
-  ListeningLed::SetMode(LedMode::kListen);
+  SetLed(LedMode::kListen);
 
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -2188,7 +2189,7 @@ void App::ControlLoop() {
           fresh_envelope_={};fresh_session_id_.clear();capture_context_={};}
         memory_switching_.store(false);
         session_ready_.store(true);
-        PauseMphelperBounded();
+        PauseNativeMedia();
       }
       if(!memory_action->greeting.empty()) {
         if (!client_->SendSayHello(memory_action->greeting)) gate_->Disarm("memory_greeting_failed");
@@ -2199,19 +2200,19 @@ void App::ControlLoop() {
       realtime::TransportEnvelope old;
       {std::lock_guard<std::mutex> lock(barge_mu_);old=fresh_envelope_;}
       if(fresh_client_ && old.valid()) {
-        (void)fresh_client_->RetireFreshTransport(old,[this] {return player_ && player_->Interrupt(player_->Generation());});
+        (void)fresh_client_->RetireFreshTransport(old,[this] {return ActivePlayerInterrupt(ActivePlayerGeneration());});
         if(memory_)(void)memory_->RetireTransportResume(old);
       }
       (void)client_->FinishSession(std::chrono::seconds(4));
     }
-    if(do_rephrase && !stopping_.load() && (!native_wake_monitor_ || !native_wake_monitor_->Blocked())) {
+    if(do_rephrase && !stopping_.load() && !NativeBlocked()) {
       InvalidateKws();
       rephrase_speaking_.store(true);
-      if(SayRepeatBounded(repeat_message))rephrase_speaking_.store(false);
+      if(SayRepeatFeedback(repeat_message))rephrase_speaking_.store(false);
       else FailWorker("repeat_feedback_stop");
     }
     if (do_start && !stopping_.load() &&
-        (!native_wake_monitor_ || !native_wake_monitor_->Blocked()) && client_ && gate_ &&
+        !NativeBlocked() && client_ && gate_ &&
         gate_->step() == wakeup::Step::kActive) {
       if(start_ticket && !KwsTicketCurrent(start_ticket))continue;
       if (!client_->StartSession(std::chrono::seconds(12))) {
@@ -2225,8 +2226,8 @@ void App::ControlLoop() {
       }
       // Only a newly established Doubao session takes over native media.
       // Playback interruption and session teardown must leave it alone.
-      if (!native_wake_monitor_ || !native_wake_monitor_->Blocked()) {
-        PauseMphelperBounded();
+      if (!NativeBlocked()) {
+        PauseNativeMedia();
       }
       bool wake_has_speech = false;
       double wake_max_rms = 0.0;
@@ -2280,15 +2281,15 @@ void App::ControlLoop() {
 void App::PlaySessionCue() {
   auto cue=cue_requested_.load();
   if(cue==audio::SessionCue::kNone)return;
-  if(player_ && !stopping_.load() && (!native_wake_monitor_ || !native_wake_monitor_->Blocked())) {
-    player_->Interrupt();const auto generation=player_->Generation();
+  if((player_ || bridge_server_) && !stopping_.load() && !NativeBlocked()) {
+    ActivePlayerInterrupt();const auto generation=ActivePlayerGeneration();
     const bool spoken=cfg_.wakeup.spoken_cues;
     const auto pcm=spoken ? audio::MakeSpokenCue(cue,cfg_.audio.playback_gain)
                           : audio::MakeSessionCue(cue==audio::SessionCue::kListen?audio::SessionCue::kWake:cue,cfg_.audio.playback_gain);
-    const bool queued=player_->Play(pcm,generation,false);
+    const bool queued=ActivePlayerPlay(pcm,generation,false);
     // Spoken clips last 1-2 s; OnAudio stays fenced while cue_requested_ is set.
-    const bool drained=queued && player_->Drain(generation,std::chrono::milliseconds(spoken?4000:300));
-    if(queued && !drained)(void)player_->Interrupt(generation);
+    const bool drained=queued && ActivePlayerDrain(generation,std::chrono::milliseconds(spoken?4000:(bridge_server_?600:300)));
+    if(queued && !drained)(void)ActivePlayerInterrupt(generation);
     kLog->info("local session cue={} drained={}",audio::SessionCueName(cue),drained);
   }
   cue_requested_.compare_exchange_strong(cue,audio::SessionCue::kNone);
@@ -2303,7 +2304,7 @@ void App::PlaybackControlLoop() {
       if (playback_stop_) return;
       expected=interrupt_generation_;interrupt_requested_ = false;
     }
-    if (player_) (void)player_->Interrupt(expected);
+    (void)ActivePlayerInterrupt(expected);
   }
 }
 
@@ -2347,7 +2348,7 @@ void App::InterruptPlayback(audio::SessionCue cue) {
   if (!kws_only_ && !stopping_.load()) {
     {
       std::lock_guard<std::mutex> lock(playback_mu_);
-      if (!playback_stop_) {interrupt_generation_=player_ ? player_->Generation() : 0;interrupt_requested_=true;
+      if (!playback_stop_) {interrupt_generation_=ActivePlayerGeneration();interrupt_requested_=true;
         if(cue!=audio::SessionCue::kNone)cue_requested_.store(cue);}
     }
     playback_cv_.notify_one();

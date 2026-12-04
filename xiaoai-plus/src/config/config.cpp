@@ -245,6 +245,17 @@ void Config::validate(bool memory_only) const {
   if (conversation.echo_canceller != "apm" && conversation.echo_canceller != "subband") {
     throw std::runtime_error("conversation.echo_canceller must be apm or subband");
   }
+  if (bridge.mode != "local" && bridge.mode != "server") {
+    throw std::runtime_error("bridge.mode must be local or server");
+  }
+  if (bridge.mode == "server") {
+    if (bridge.listen_addr.empty() || bridge.listen_port <= 0 || bridge.listen_port > 65535) {
+      throw std::runtime_error("bridge.listen_addr and valid bridge.listen_port (1..65535) are required");
+    }
+    if (conversation.echo_canceller == "subband") {
+      throw std::runtime_error("bridge.mode=server does not support full-duplex echo_canceller=subband");
+    }
+  }
   if(conversation.barge_processing_io_delay_hint_ms<0 ||
      conversation.barge_processing_io_delay_hint_ms>500)
     throw std::runtime_error("conversation.barge_processing_io_delay_hint_ms must be 0..500");
@@ -379,6 +390,7 @@ Config load(const std::string& path, bool memory_only) {
       }
       SetIfPresent(kv, "duplex_mode", &cfg.conversation.duplex_mode);
       SetIfPresent(kv, "echo_canceller", &cfg.conversation.echo_canceller);
+      SetIfPresent(kv, "usage_dir", &cfg.conversation.usage_dir);
       if (auto limit = kv.find("daily_token_limit"); limit != kv.end()) {
         if (limit->second.empty() ||
             !std::all_of(limit->second.begin(), limit->second.end(),
@@ -459,6 +471,21 @@ Config load(const std::string& path, bool memory_only) {
         if (dump->second != "0" && dump->second != "1")
           throw std::runtime_error("audio.dump_output_audio_raw must be 0 or 1");
         cfg.audio.dump_output_audio_raw = dump->second == "1";
+      }
+    }
+
+    if (auto it = sections.find("bridge"); it != sections.end()) {
+      const auto& kv = it->second;
+      SetIfPresent(kv, "mode", &cfg.bridge.mode);
+      SetIfPresent(kv, "listen_addr", &cfg.bridge.listen_addr);
+      SetIfPresent(kv, "allowed_client_ip", &cfg.bridge.allowed_client_ip);
+      SetIfPresent(kv, "token", &cfg.bridge.token);
+      if (auto port = kv.find("listen_port"); port != kv.end()) {
+        size_t parsed = 0;
+        try { cfg.bridge.listen_port = std::stoi(port->second, &parsed); }
+        catch (...) { throw std::runtime_error("bridge.listen_port must be 1..65535"); }
+        if (parsed != port->second.size())
+          throw std::runtime_error("bridge.listen_port must be 1..65535");
       }
     }
   }

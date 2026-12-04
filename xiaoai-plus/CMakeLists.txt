@@ -142,6 +142,8 @@ add_library(xiaoai_plus_core
   src/memory/http.cpp
   src/memory/selftest.cpp
   src/app/app.cpp
+  src/bridge/ax5_bridge_server.cpp
+  src/device/device_control.cpp
   src/input/stop_key.cpp
   src/app/native_wake_monitor.cpp
   src/audio/recorder_arecord.cpp
@@ -203,6 +205,23 @@ target_link_libraries(xiaoai_plus_speaker PRIVATE xiaoai_plus_core)
 # Fully static binary so it runs on older glibc devices (device has glibc 2.25)
 if(CMAKE_CROSSCOMPILING)
   target_link_options(xiaoai_plus_speaker PRIVATE -static -Wl,-z,noexecstack)
+endif()
+
+# --- lightweight LX06 audio/control bridge (no onnxruntime/webrtc/openssl) ---
+add_executable(lx06_audio_bridge
+  src/bridge/lx06_bridge_main.cpp
+  src/device/device_control.cpp
+  src/audio/kws_preprocess.cpp
+  src/audio/subband_aec.cpp
+  src/audio/recorder_arecord.cpp
+  src/audio/player_aplay.cpp
+  src/app/native_wake_monitor.cpp
+  src/input/stop_key.cpp
+)
+target_include_directories(lx06_audio_bridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(lx06_audio_bridge PRIVATE spdlog::spdlog Threads::Threads)
+if(CMAKE_CROSSCOMPILING)
+  target_link_options(lx06_audio_bridge PRIVATE -static -Wl,-z,noexecstack)
 endif()
 
 # Local integration probe; never part of the resident binary or deployment.

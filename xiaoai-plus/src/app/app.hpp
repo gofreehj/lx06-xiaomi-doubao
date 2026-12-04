@@ -19,7 +19,9 @@
 #include "audio/recorder.hpp"
 #include "audio/kws_preprocess.hpp"
 #include "audio/kws_diagnostics.hpp"
+#include "bridge/ax5_bridge_server.hpp"
 #include "config/config.hpp"
+#include "device/device_control.hpp"
 #include "audio/aec_webrtc.hpp"
 #include "audio/subband_aec.hpp"
 #include "audio/ordinary_barge_capture.hpp"
@@ -69,6 +71,21 @@ class App {
 
   void OnInputAudio(const std::vector<uint8_t>& chunk);
   void OnInputAudioStamped(const std::vector<uint8_t>& chunk, const audio::CaptureStamp& stamp);
+  void OnBridgeAudioUp(const std::vector<uint8_t>& pcm_3ch, const audio::CaptureStamp& stamp,
+                       bool ref_playing);
+  void ProcessPreparedAudio(bool ref_playing);
+  bool IsBridgeServer() const { return cfg_.bridge.mode == "server"; }
+  bool NativeBlocked() const;
+  void SetLed(device::LedMode mode);
+  void LedNativeTakeover();
+  void PauseNativeMedia();
+  bool SayRepeatFeedback(const std::string& msg);
+  uint64_t ActivePlayerGeneration() const;
+  bool ActivePlayerPlay(const std::vector<uint8_t>& chunk, uint64_t gen, bool notify = true);
+  bool ActivePlayerInterrupt(uint64_t gen);
+  void ActivePlayerInterrupt();
+  bool ActivePlayerDrain(uint64_t gen,
+                         std::chrono::milliseconds timeout = std::chrono::milliseconds(3000));
   void ProcessOrdinaryBargeCapture(const audio::CaptureStamp& stamp);
   void HandleOrdinaryBarge();
   void OnFreshEvent(const realtime::TransportEnvelope&,const realtime::duplex::Event&);
@@ -151,6 +168,7 @@ class App {
   std::unique_ptr<audio::KwsDiagnostics> kws_stats_;
   std::chrono::steady_clock::time_point last_kws_diag_log_{};
   std::unique_ptr<audio::AplayPlayer> player_;
+  std::unique_ptr<bridge::Ax5BridgeServer> bridge_server_;
   std::unique_ptr<realtime::Client> client_;
   std::unique_ptr<realtime::Client> fresh_client_;
   std::unique_ptr<audio::shadow::PairedWebrtcAec> barge_aec_;

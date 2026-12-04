@@ -121,6 +121,14 @@ struct Memory {
   std::string identity_question;
 };
 
+struct Bridge {
+  std::string mode{"local"};  // "local" or "server"
+  std::string listen_addr{"192.168.31.1"};
+  int listen_port{5100};
+  std::string allowed_client_ip{"192.168.31.85"};
+  std::string token;
+};
+
 struct Config {
   Realtime realtime;
   AudioPreset audio;
@@ -129,6 +137,7 @@ struct Config {
   ConversationPreset conversation;
   Memory memory;
   StopKey stop_key;
+  Bridge bridge;
 
   void normalize();
   void validate(bool memory_only = false) const;
