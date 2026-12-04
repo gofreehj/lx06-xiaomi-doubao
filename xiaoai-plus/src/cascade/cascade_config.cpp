@@ -158,6 +158,11 @@ bool ParseCascadeConfigText(const std::string& ini_text, CascadeConfig* out, std
       else if (key == "kws_threshold") { if (!ParseFloat(val, &cfg.wakeup.kws_threshold)) return bad_num("kws_threshold"); }
       else if (key == "exit_playback_threshold") { if (!ParseFloat(val, &cfg.wakeup.exit_playback_threshold)) return bad_num("exit_playback_threshold"); }
       else if (key == "kws_num_threads") { if (!ParseInt(val, &cfg.wakeup.kws_num_threads)) return bad_num("kws_num_threads"); }
+      else if (key == "s32_shift") {
+        if (!ParseInt(val, &cfg.wakeup.s32_shift) || cfg.wakeup.s32_shift < 8 || cfg.wakeup.s32_shift > 16) {
+          return bad_num("s32_shift");
+        }
+      }
     } else if (section == "conversation") {
       if (key == "idle_seconds") { if (!ParseInt(val, &cfg.conversation.idle_seconds)) return bad_num("idle_seconds"); }
       else if (key == "short_silence_ms") { if (!ParseInt(val, &cfg.conversation.short_silence_ms)) return bad_num("short_silence_ms"); }

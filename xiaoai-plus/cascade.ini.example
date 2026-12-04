@@ -19,6 +19,7 @@ joiner_path = assets/joiner.onnx
 kws_threshold = 0.12
 exit_playback_threshold = 0.45
 kws_num_threads = 2
+s32_shift = 13
 
 [conversation]
 idle_seconds = 8

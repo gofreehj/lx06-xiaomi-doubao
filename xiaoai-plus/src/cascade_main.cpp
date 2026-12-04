@@ -50,6 +50,7 @@ class Ax5BridgeAdapter final : public xiaoai_plus::cascade::IBridgeAdapter {
     wcfg.kws_threshold = cfg.wakeup.kws_threshold;
     wcfg.exit_playback_threshold = cfg.wakeup.exit_playback_threshold;
     wcfg.kws_num_threads = cfg.wakeup.kws_num_threads;
+    wcfg.s32_shift = cfg.wakeup.s32_shift;
 
     xiaoai_plus::config::StopKey scfg;
     server_ = std::make_unique<xiaoai_plus::bridge::Ax5BridgeServer>(bcfg, wcfg, scfg, 512);
@@ -144,6 +145,7 @@ int main(int argc, char** argv) {
   wcfg.kws_threshold = cfg.wakeup.kws_threshold;
   wcfg.exit_playback_threshold = cfg.wakeup.exit_playback_threshold;
   wcfg.kws_num_threads = cfg.wakeup.kws_num_threads;
+  wcfg.s32_shift = cfg.wakeup.s32_shift;
 
   auto bridge = std::make_shared<Ax5BridgeAdapter>(cfg);
   auto frontend = std::make_shared<WebRtcFrontendAdapter>();
