@@ -1,0 +1,691 @@
+#include "cascade/cascade_app.hpp"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cstring>
+
+#include "audio/kws_preprocess.hpp"
+#include "audio/session_cue.hpp"
+#include "cascade/local_intent.hpp"
+#include "cascade/pcm_resampler.hpp"
+#include "cascade/sentence_splitter.hpp"
+
+namespace xiaoai_plus::cascade {
+namespace {
+
+int64_t NowSteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool EndsWithPunctuation(const std::string& text) {
+  if (text.empty()) return false;
+  const char last = text.back();
+  if (last == '.' || last == '!' || last == '?' || last == ',' || last == ';') return true;
+  if (text.size() >= 3) {
+    const std::string tail = text.substr(text.size() - 3);
+    if (tail == "。" || tail == "！" || tail == "？" || tail == "，" || tail == "；") {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+CascadeApp::CascadeApp(CascadeConfig cfg,
+                       std::shared_ptr<IBridgeAdapter> bridge,
+                       std::shared_ptr<IAudioFrontend> frontend,
+                       std::shared_ptr<wakeup::IKwsEngine> kws,
+                       std::shared_ptr<AsrProvider> asr,
+                       std::shared_ptr<LlmProvider> llm,
+                       std::shared_ptr<TtsProvider> tts,
+                       std::shared_ptr<CostMeter> cost_meter)
+    : cfg_(std::move(cfg)),
+      bridge_(std::move(bridge)),
+      frontend_(std::move(frontend)),
+      kws_(std::move(kws)),
+      asr_(std::move(asr)),
+      llm_(std::move(llm)),
+      tts_(std::move(tts)),
+      meter_(std::move(cost_meter)),
+      vad_(VadConfig{16000,
+                     cfg_.conversation.short_silence_ms,
+                     cfg_.conversation.long_silence_ms,
+                     cfg_.conversation.max_utterance_seconds * 1000}) {}
+
+CascadeApp::~CascadeApp() {
+  Stop();
+}
+
+std::chrono::milliseconds CascadeApp::ComputeDrainTimeout(size_t pushed_pcm_bytes) {
+  // 24 kHz mono S16_LE = 48,000 bytes/sec
+  const uint64_t play_ms = (static_cast<uint64_t>(pushed_pcm_bytes) * 1000ULL) / 48000ULL;
+  return std::chrono::milliseconds(play_ms + 3000ULL);
+}
+
+bool CascadeApp::Start() {
+  if (running_.exchange(true)) return true;
+
+  bridge_->SetOnAudioUp([this](const std::vector<uint8_t>& frame) {
+    OnAudioUpFromBridge(frame);
+  });
+  bridge_->SetOnNativeWake([this]() {
+    PostEvent(FsmEvent{EventType::kNativeWake, 0, "native_wake"});
+  });
+  bridge_->SetOnStopKey([this]() {
+    PostEvent(FsmEvent{EventType::kStopKey, 0, "stop_key"});
+  });
+  bridge_->SetOnClientDisconnect([this]() {
+    PostEvent(FsmEvent{EventType::kClientDisconnect, 0, "client_disconnect"});
+  });
+
+  if (!bridge_->Start()) {
+    running_.store(false);
+    return false;
+  }
+
+  fsm_thread_ = std::thread(&CascadeApp::FsmActorLoop, this);
+  pipeline_thread_ = std::thread(&CascadeApp::TurnPipelineLoop, this);
+  audio_thread_ = std::thread(&CascadeApp::AudioFrontLoop, this);
+  return true;
+}
+
+void CascadeApp::Stop() {
+  if (!running_.exchange(false)) return;
+
+  {
+    std::lock_guard<std::mutex> lock(fsm_mu_);
+    CancelActiveTurnLocked();
+  }
+  if (bridge_) bridge_->Stop();
+
+  audio_cv_.notify_all();
+  fsm_cv_.notify_all();
+  pipe_cv_.notify_all();
+
+  if (audio_thread_.joinable()) audio_thread_.join();
+  if (pipeline_thread_.joinable()) pipeline_thread_.join();
+  if (fsm_thread_.joinable()) fsm_thread_.join();
+}
+
+void CascadeApp::PostEvent(FsmEvent ev) {
+  {
+    std::lock_guard<std::mutex> lock(fsm_mu_);
+    fsm_events_.push_back(std::move(ev));
+  }
+  fsm_cv_.notify_one();
+}
+
+void CascadeApp::OnAudioUpFromBridge(const std::vector<uint8_t>& frame3ch) {
+  if (!running_.load(std::memory_order_acquire)) return;
+  metrics_.audio_frames_in.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    if (audio_queue_.size() >= kMaxAudioQueueFrames) {
+      audio_queue_.pop_front();
+      metrics_.audio_frames_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    audio_queue_.push_back(frame3ch);
+  }
+  audio_cv_.notify_one();
+}
+
+void CascadeApp::AudioFrontLoop() {
+  audio::KwsAgc kws_agc;
+  std::vector<uint8_t> ch0_bytes;
+  std::vector<uint8_t> ch1_bytes;
+  std::vector<uint8_t> ch2_bytes;
+  std::atomic<bool> partial_has_punct{false};
+  std::atomic<bool> asr_saw_text{false};
+  std::atomic<bool> asr_definite_fired{false};
+
+  while (running_.load(std::memory_order_acquire)) {
+    std::vector<uint8_t> frame3ch;
+    {
+      std::unique_lock<std::mutex> lock(audio_mu_);
+      audio_cv_.wait(lock, [this]() {
+        return !running_.load(std::memory_order_acquire) || !audio_queue_.empty();
+      });
+      if (!running_.load(std::memory_order_acquire)) break;
+      frame3ch = std::move(audio_queue_.front());
+      audio_queue_.pop_front();
+    }
+
+    // Input format: interleaved 3-ch 16kHz S16_LE (6 bytes per sample frame)
+    if (frame3ch.size() < 6 || (frame3ch.size() % 6) != 0) continue;
+    const size_t n_samples = frame3ch.size() / 6;
+    const size_t mono_bytes = n_samples * 2;
+
+    ch0_bytes.resize(mono_bytes);
+    ch1_bytes.resize(mono_bytes);
+    ch2_bytes.resize(mono_bytes);
+
+    const auto* in = reinterpret_cast<const int16_t*>(frame3ch.data());
+    auto* c0 = reinterpret_cast<int16_t*>(ch0_bytes.data());
+    auto* c1 = reinterpret_cast<int16_t*>(ch1_bytes.data());
+    auto* c2 = reinterpret_cast<int16_t*>(ch2_bytes.data());
+    for (size_t i = 0; i < n_samples; ++i) {
+      c0[i] = in[3 * i + 0];  // KWS beam
+      c1[i] = in[3 * i + 1];  // Capture beam
+      c2[i] = in[3 * i + 2];  // ch7 playback reference
+    }
+
+    // 1. Continuously feed WebRTC APM across ALL states so adaptive AEC stays hot.
+    std::vector<uint8_t> clean_pcm = ch1_bytes;
+    if (frontend_) {
+      frontend_->AnalyzeReverseStream(ch2_bytes.data(), ch2_bytes.size());
+      auto processed = frontend_->ProcessCaptureStream(ch1_bytes.data(), ch1_bytes.size());
+      if (!processed.empty()) clean_pcm = std::move(processed);
+    }
+
+    const CascadeState cur_state = state_.load(std::memory_order_acquire);
+
+    // 2. KWS detection (disabled while YIELDED to native XiaoAI).
+    if (kws_ && cur_state != CascadeState::kYielded) {
+      kws_agc.Process(c0, n_samples);
+      if (auto hit = kws_->AcceptPcm16(ch0_bytes.data(), ch0_bytes.size(), 16000, 1, 16)) {
+        const bool is_exit = !wakeup::StrongExitWord(hit->keyword).empty();
+        if (is_exit) {
+          if (cur_state == CascadeState::kResponding && echo_guard_.Contains(hit->keyword)) {
+            metrics_.echo_exits_blocked.fetch_add(1, std::memory_order_relaxed);
+            spdlog::info("CascadeApp: blocked echo-triggered exit keyword '{}'", hit->keyword);
+          } else if (cur_state == CascadeState::kListening || cur_state == CascadeState::kResponding) {
+            PostEvent(FsmEvent{EventType::kKwsExit, turn_id_.load(std::memory_order_acquire), hit->keyword});
+          }
+        } else {
+          // Wake word hit (e.g. "豆包豆包")
+          PostEvent(FsmEvent{EventType::kKwsWake, turn_id_.load(std::memory_order_acquire), hit->keyword});
+        }
+      }
+    }
+
+    // 3. Listening state: enforce deterministic post-wake mute window, then feed VAD + streaming ASR.
+    if (cur_state == CascadeState::kListening) {
+      const int64_t now_ms = NowSteadyMs();
+      if (now_ms < listen_mute_until_ms_.load(std::memory_order_acquire)) {
+        continue;
+      }
+
+      const uint64_t cur_turn = turn_id_.load(std::memory_order_acquire);
+      std::shared_ptr<TurnCancelToken> turn_cancel;
+      {
+        std::lock_guard<std::mutex> lock(fsm_mu_);
+        if (state_.load(std::memory_order_acquire) != CascadeState::kListening ||
+            turn_id_.load(std::memory_order_acquire) != cur_turn) {
+          continue;
+        }
+        turn_cancel = active_cancel_;
+      }
+
+      std::lock_guard<std::mutex> feed_lock(asr_feed_mu_);
+      if (active_asr_turn_id_.load(std::memory_order_acquire) != cur_turn) {
+        vad_.Reset();
+        partial_has_punct.store(false, std::memory_order_relaxed);
+        asr_saw_text.store(false, std::memory_order_relaxed);
+        asr_definite_fired.store(false, std::memory_order_relaxed);
+        bool started = false;
+        if (asr_) {
+          started = asr_->BeginSession(
+              cur_turn, turn_cancel,
+              [this, cur_turn, &partial_has_punct, &asr_saw_text, &asr_definite_fired](
+                  const std::string& partial, bool definite) {
+                if (!partial.empty()) {
+                  asr_saw_text.store(true, std::memory_order_relaxed);
+                  partial_has_punct.store(EndsWithPunctuation(partial), std::memory_order_relaxed);
+                  if (definite && !asr_definite_fired.exchange(true)) {
+                    PostEvent(FsmEvent{EventType::kVadEndpoint, cur_turn, "asr_definite"});
+                  }
+                }
+              });
+        }
+        asr_session_ready_.store(started, std::memory_order_release);
+        active_asr_turn_id_.store(cur_turn, std::memory_order_release);
+      }
+
+      const auto* clean_s16 = reinterpret_cast<const int16_t*>(clean_pcm.data());
+      const size_t clean_samples = clean_pcm.size() / 2;
+      if (asr_ && asr_session_ready_.load(std::memory_order_acquire)) {
+        asr_->FeedPcm16k(clean_s16, clean_samples);
+      }
+
+      const bool use_short = (vad_.SpeechDurationMs() < 1500) || partial_has_punct.load(std::memory_order_relaxed);
+      const VadEvent vev = vad_.Feed(clean_s16, clean_samples, use_short);
+      if (vev == VadEvent::kEndpointSilence || vev == VadEvent::kMaxDuration) {
+        spdlog::info("CascadeVAD: turn={} endpoint={} speech_ms={} max_rms={:.1f} floor={:.1f}",
+                     cur_turn, vev == VadEvent::kMaxDuration ? "max_duration" : "silence",
+                     vad_.SpeechDurationMs(), vad_.MaxRms(), vad_.NoiseFloorRms());
+        PostEvent(FsmEvent{EventType::kVadEndpoint, cur_turn,
+                           vev == VadEvent::kMaxDuration ? "max_duration" : "silence"});
+      } else if (!vad_.SpeechDetected() &&
+                 vad_.ElapsedMs() >= cfg_.conversation.idle_seconds * 1000) {
+        if (asr_saw_text.load(std::memory_order_relaxed)) {
+          spdlog::info("CascadeVAD: turn={} fallback endpoint via ASR text (max_rms={:.1f} floor={:.1f})",
+                       cur_turn, vad_.MaxRms(), vad_.NoiseFloorRms());
+          PostEvent(FsmEvent{EventType::kVadEndpoint, cur_turn, "asr_text_timeout"});
+        } else {
+          spdlog::info("CascadeVAD: turn={} idle_timeout (max_rms={:.1f} floor={:.1f})",
+                       cur_turn, vad_.MaxRms(), vad_.NoiseFloorRms());
+          PostEvent(FsmEvent{EventType::kIdleTimeout, cur_turn, "idle_timeout"});
+        }
+      }
+    }
+  }
+}
+
+void CascadeApp::CancelActiveTurnLocked() {
+  if (active_cancel_) {
+    active_cancel_->Cancel();
+    active_cancel_.reset();
+    metrics_.turns_cancelled.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (bridge_) {
+    const uint64_t cur_gen = bridge_->PlayerGeneration();
+    bridge_->Interrupt(cur_gen);
+  }
+  if (asr_) asr_->Abort();
+  if (tts_) tts_->Abort();
+  echo_guard_.Reset();
+}
+
+void CascadeApp::EnterIdleLocked(const char* reason) {
+  const CascadeState prev = state_.load(std::memory_order_acquire);
+  turn_id_.fetch_add(1, std::memory_order_acq_rel);
+  CancelActiveTurnLocked();
+  asr_session_ready_.store(false, std::memory_order_release);
+  state_.store(CascadeState::kIdle, std::memory_order_release);
+  state_entered_at_ = std::chrono::steady_clock::now();
+  if (kws_) kws_->SetExitWordsEnabled(false, false);
+  if (bridge_) bridge_->SendLedMode(device::LedMode::kOff);
+  spdlog::info("CascadeFSM: {} -> IDLE ({})", CascadeStateName(prev), reason);
+}
+
+void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
+  const CascadeState prev = state_.load(std::memory_order_acquire);
+  const uint64_t new_turn = turn_id_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  CancelActiveTurnLocked();
+  active_cancel_ = std::make_shared<TurnCancelToken>();
+  asr_session_ready_.store(false, std::memory_order_release);
+  state_.store(CascadeState::kListening, std::memory_order_release);
+  state_entered_at_ = std::chrono::steady_clock::now();
+
+  if (kws_) kws_->SetExitWordsEnabled(true, false);
+  if (bridge_) {
+    bridge_->SendMphelperPause();
+    bridge_->SendLedMode(device::LedMode::kListen);
+    if (play_wake_cue) {
+      std::vector<uint8_t> reply_pcm;
+      int reply_ms = 0;
+      {
+        std::lock_guard<std::mutex> rlock(wake_reply_mu_);
+        reply_pcm = wake_reply_pcm_;
+        reply_ms = wake_reply_duration_ms_;
+      }
+      const uint64_t gen = bridge_->PlayerGeneration();
+      if (!reply_pcm.empty()) {
+        size_t offset = 0;
+        while (offset < reply_pcm.size()) {
+          const size_t chunk_len = std::min(kPlayChunkBytes, reply_pcm.size() - offset);
+          std::vector<uint8_t> chunk(reply_pcm.begin() + static_cast<std::ptrdiff_t>(offset),
+                                     reply_pcm.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
+          bridge_->Play(chunk, gen, false);
+          offset += chunk_len;
+        }
+        listen_mute_until_ms_.store(NowSteadyMs() + reply_ms + 100,
+                                    std::memory_order_release);
+      } else {
+        auto cue = audio::MakeSessionCue(audio::SessionCue::kWake, cfg_.tts.playback_gain);
+        if (!cue.empty()) {
+          bridge_->Play(cue, gen, false);
+        }
+        listen_mute_until_ms_.store(NowSteadyMs() + cfg_.conversation.wake_cue_mute_ms,
+                                    std::memory_order_release);
+      }
+    } else {
+      // Short post-playback tail guard (180ms) prevents room reverb from triggering empty ASR.
+      listen_mute_until_ms_.store(NowSteadyMs() + 180, std::memory_order_release);
+    }
+  }
+  spdlog::info("CascadeFSM: {} -> LISTENING turn={} cue={} ({})",
+               CascadeStateName(prev), new_turn, play_wake_cue, reason);
+}
+
+void CascadeApp::EnterRespondingLocked(const char* reason) {
+  const CascadeState prev = state_.load(std::memory_order_acquire);
+  const uint64_t cur_turn = turn_id_.load(std::memory_order_acquire);
+  state_.store(CascadeState::kResponding, std::memory_order_release);
+  state_entered_at_ = std::chrono::steady_clock::now();
+  metrics_.turns_started.fetch_add(1, std::memory_order_relaxed);
+  if (kws_) kws_->SetExitWordsEnabled(true, false);
+  if (bridge_) bridge_->SendLedMode(device::LedMode::kThink);
+
+  PipelineJob job;
+  job.turn_id = cur_turn;
+  job.cancel = active_cancel_;
+  job.asr_session_started = asr_session_ready_.load(std::memory_order_acquire);
+  {
+    std::lock_guard<std::mutex> plock(pipe_mu_);
+    pipe_jobs_.push_back(std::move(job));
+  }
+  pipe_cv_.notify_one();
+  spdlog::info("CascadeFSM: {} -> RESPONDING turn={} ({})", CascadeStateName(prev), cur_turn, reason);
+}
+
+void CascadeApp::EnterYieldedLocked() {
+  const CascadeState prev = state_.load(std::memory_order_acquire);
+  turn_id_.fetch_add(1, std::memory_order_acq_rel);
+  CancelActiveTurnLocked();
+  asr_session_ready_.store(false, std::memory_order_release);
+  state_.store(CascadeState::kYielded, std::memory_order_release);
+  state_entered_at_ = std::chrono::steady_clock::now();
+  if (kws_) kws_->SetExitWordsEnabled(false, false);
+  if (bridge_) bridge_->SendLedNativeTakeover();
+  spdlog::info("CascadeFSM: {} -> YIELDED (native_wake)", CascadeStateName(prev));
+}
+
+void CascadeApp::FsmActorLoop() {
+  while (running_.load(std::memory_order_acquire)) {
+    std::optional<FsmEvent> ev;
+    {
+      std::unique_lock<std::mutex> lock(fsm_mu_);
+      fsm_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+        return !running_.load(std::memory_order_acquire) || !fsm_events_.empty();
+      });
+      if (!running_.load(std::memory_order_acquire)) break;
+      if (!fsm_events_.empty()) {
+        ev = std::move(fsm_events_.front());
+        fsm_events_.pop_front();
+      }
+    }
+
+    std::lock_guard<std::mutex> lock(fsm_mu_);
+    const CascadeState cur = state_.load(std::memory_order_acquire);
+
+    if (!ev.has_value()) {
+      // Periodic housekeeping: exit YIELDED once NativeBlocked clears.
+      if (cur == CascadeState::kYielded && bridge_ && !bridge_->NativeBlocked()) {
+        EnterIdleLocked("native_unblocked");
+      }
+      continue;
+    }
+
+    const uint64_t cur_turn = turn_id_.load(std::memory_order_acquire);
+    switch (ev->type) {
+      case EventType::kClientDisconnect:
+        EnterIdleLocked("client_disconnect");
+        break;
+
+      case EventType::kNativeWake:
+        EnterYieldedLocked();
+        break;
+
+      case EventType::kNativeUnblocked:
+        if (cur == CascadeState::kYielded) {
+          EnterIdleLocked("native_unblocked");
+        }
+        break;
+
+      case EventType::kStopKey:
+        if (cur != CascadeState::kIdle) {
+          EnterIdleLocked("stop_key");
+        }
+        break;
+
+      case EventType::kKwsExit:
+        if (cur == CascadeState::kListening || cur == CascadeState::kResponding) {
+          EnterIdleLocked("kws_exit");
+        }
+        break;
+
+      case EventType::kKwsWake:
+        if (cur == CascadeState::kYielded) break;
+        if (bridge_ && bridge_->NativeBlocked()) {
+          EnterYieldedLocked();
+          break;
+        }
+        EnterListeningLocked(/*play_wake_cue=*/true, "kws_wake");
+        break;
+
+      case EventType::kVadEndpoint:
+        if (cur == CascadeState::kListening && ev->turn_id == cur_turn) {
+          EnterRespondingLocked(ev->detail.c_str());
+        }
+        break;
+
+      case EventType::kIdleTimeout:
+        if (cur == CascadeState::kListening && ev->turn_id == cur_turn) {
+          EnterIdleLocked("idle_timeout");
+        }
+        break;
+
+      case EventType::kTurnFinished:
+      case EventType::kTurnResumeListening:
+        if (cur == CascadeState::kResponding && ev->turn_id == cur_turn) {
+          EnterListeningLocked(/*play_wake_cue=*/false, ev->detail.c_str());
+        }
+        break;
+
+      case EventType::kTurnToIdle:
+        if (cur == CascadeState::kResponding && ev->turn_id == cur_turn) {
+          EnterIdleLocked(ev->detail.c_str());
+        }
+        break;
+    }
+  }
+}
+
+void CascadeApp::PrewarmWakeReply() {
+  if (!tts_ || cfg_.conversation.wake_reply_text.empty()) return;
+  auto cancel = std::make_shared<TurnCancelToken>();
+  std::vector<uint8_t> pcm;
+  pcm.reserve(48000);
+  const bool started = tts_->BeginTurn(
+      0, cancel,
+      [&](const uint8_t* data, size_t len) -> bool {
+        if (!running_.load(std::memory_order_acquire)) return false;
+        if (data && len > 0 && pcm.size() < 48000 * 3) {
+          pcm.insert(pcm.end(), data, data + len);
+        }
+        return true;
+      });
+  if (!started) {
+    spdlog::warn("CascadeApp: wake reply prewarm BeginTurn failed, falling back to tone cue");
+    return;
+  }
+  tts_->FeedText(cfg_.conversation.wake_reply_text);
+  tts_->Finish(5000);
+  if (pcm.size() >= 1920) {  // >= 40ms valid 24kHz PCM
+    ApplyPlaybackGainAndSoftLimit(&pcm, cfg_.tts.playback_gain);
+    const int duration_ms = static_cast<int>((static_cast<uint64_t>(pcm.size()) * 1000ULL) / 48000ULL);
+    {
+      std::lock_guard<std::mutex> lock(wake_reply_mu_);
+      wake_reply_pcm_ = std::move(pcm);
+      wake_reply_duration_ms_ = duration_ms;
+    }
+    spdlog::info("CascadeApp: prewarmed wake reply '{}' ({}ms, {}B)",
+                 cfg_.conversation.wake_reply_text, duration_ms, wake_reply_pcm_.size());
+  }
+}
+
+void CascadeApp::TurnPipelineLoop() {
+  PrewarmWakeReply();
+  while (running_.load(std::memory_order_acquire)) {
+    PipelineJob job;
+    {
+      std::unique_lock<std::mutex> lock(pipe_mu_);
+      pipe_cv_.wait(lock, [this]() {
+        return !running_.load(std::memory_order_acquire) || !pipe_jobs_.empty();
+      });
+      if (!running_.load(std::memory_order_acquire)) break;
+      job = std::move(pipe_jobs_.front());
+      pipe_jobs_.pop_front();
+    }
+    ExecuteTurnJob(job);
+  }
+}
+
+void CascadeApp::ExecuteTurnJob(const PipelineJob& job) {
+  auto is_stale = [&]() {
+    return !running_.load(std::memory_order_acquire) ||
+           (job.cancel && job.cancel->IsCancelled()) ||
+           turn_id_.load(std::memory_order_acquire) != job.turn_id;
+  };
+
+  if (is_stale()) return;
+
+  // 1. Finalize ASR transcript
+  const int64_t t_turn_start = NowSteadyMs();
+  AsrResult asr_res;
+  if (asr_ && job.asr_session_started) {
+    asr_res = asr_->FinishAndGetFinal(cfg_.asr.final_timeout_ms);
+  }
+  if (is_stale()) return;
+
+  const int64_t t_asr_done = NowSteadyMs();
+  if (!asr_res.ok || asr_res.text.empty()) {
+    spdlog::warn("CascadeTurn: turn={} ASR empty/failed ({}ms, ok={}, err='{}')",
+                 job.turn_id, t_asr_done - t_turn_start, asr_res.ok, asr_res.error);
+    PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "asr_empty"});
+    return;
+  }
+  spdlog::info("CascadeTurn: turn={} ASR final ({}ms, audio={}ms): '{}'",
+               job.turn_id, t_asr_done - t_turn_start, asr_res.audio_ms, asr_res.text);
+
+  // 2. 0ms Local Intent Router
+  const LocalIntentResult intent = ClassifyLocalIntent(asr_res.text);
+  if (intent.kind == LocalIntentKind::kNoise) {
+    PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "local_noise"});
+    return;
+  }
+  if (intent.kind == LocalIntentKind::kVolumeUp || intent.kind == LocalIntentKind::kVolumeDown) {
+    if (bridge_) {
+      bridge_->SendVolumeAdjust(intent.kind == LocalIntentKind::kVolumeUp ? +1 : -1);
+    }
+    PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "local_volume"});
+    return;
+  }
+  if (intent.kind == LocalIntentKind::kExit) {
+    if (bridge_) {
+      auto cue = audio::MakeSessionCue(audio::SessionCue::kExit, 1.0f);
+      if (!cue.empty()) {
+        const uint64_t gen = bridge_->PlayerGeneration();
+        bridge_->Play(cue, gen, true);
+        bridge_->Drain(gen, ComputeDrainTimeout(cue.size()));
+      }
+    }
+    PostEvent(FsmEvent{EventType::kTurnToIdle, job.turn_id, "local_exit"});
+    return;
+  }
+
+  // 3. Launch TTS handshake in parallel with streaming LLM to eliminate 500-700ms serial latency.
+  if (!llm_ || !tts_ || !bridge_) {
+    PostEvent(FsmEvent{EventType::kTurnResumeListening, job.turn_id, "missing_provider"});
+    return;
+  }
+
+  const uint64_t play_gen = bridge_->PlayerGeneration();
+  std::atomic<size_t> pushed_pcm_bytes{0};
+  std::atomic<bool> speaking_led_sent{false};
+
+  std::atomic<bool> tts_started{false};
+  std::thread tts_connect_thread([&]() {
+    const bool ok = tts_->BeginTurn(
+        job.turn_id, job.cancel,
+        [&](const uint8_t* pcm_bytes, size_t len) -> bool {
+          if (is_stale()) return false;
+          if (!pcm_bytes || len == 0) return true;
+
+          std::vector<uint8_t> scaled(pcm_bytes, pcm_bytes + len);
+          ApplyPlaybackGainAndSoftLimit(&scaled, cfg_.tts.playback_gain);
+
+          if (!speaking_led_sent.exchange(true)) {
+            spdlog::info("CascadeTurn: turn={} TTS first_pcm ({}ms from endpoint)",
+                         job.turn_id, NowSteadyMs() - t_turn_start);
+            bridge_->SendLedMode(device::LedMode::kSpeak);
+          }
+
+          size_t offset = 0;
+          while (offset < scaled.size()) {
+            if (is_stale()) return false;
+            const size_t chunk_len = std::min(kPlayChunkBytes, scaled.size() - offset);
+            std::vector<uint8_t> chunk(scaled.begin() + static_cast<std::ptrdiff_t>(offset),
+                                       scaled.begin() + static_cast<std::ptrdiff_t>(offset + chunk_len));
+            if (!bridge_->Play(chunk, play_gen, true)) {
+              return false;
+            }
+            pushed_pcm_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+            offset += chunk_len;
+          }
+          return true;
+        });
+    tts_started.store(ok, std::memory_order_release);
+  });
+
+  bool tts_joined = false;
+  auto ensure_tts_ready = [&]() -> bool {
+    if (!tts_joined) {
+      if (tts_connect_thread.joinable()) tts_connect_thread.join();
+      tts_joined = true;
+    }
+    return tts_started.load(std::memory_order_acquire);
+  };
+
+  SentenceSplitter splitter;
+  const std::string turn_id_str = std::to_string(job.turn_id);
+  bool first_delta = true;
+
+  LlmResult llm_res = llm_->StreamChat(
+      job.turn_id, asr_res.text, job.cancel,
+      [&](const std::string& delta) -> bool {
+        if (is_stale()) return false;
+        if (first_delta) {
+          spdlog::info("CascadeTurn: turn={} LLM first_delta ({}ms from endpoint)",
+                       job.turn_id, NowSteadyMs() - t_turn_start);
+        }
+        echo_guard_.Update(turn_id_str, delta, /*done=*/false, /*created=*/first_delta);
+        first_delta = false;
+
+        auto clauses = splitter.Feed(delta);
+        for (const auto& c : clauses) {
+          if (is_stale()) return false;
+          if (!ensure_tts_ready()) return false;
+          if (!tts_->FeedText(c)) return false;
+        }
+        return true;
+      });
+  if (!llm_res.ok && !llm_res.cancelled) {
+    spdlog::error("CascadeTurn: turn={} LLM failed: {}", job.turn_id, llm_res.error);
+  }
+
+  const bool tts_ok = ensure_tts_ready();
+  if (!is_stale() && tts_ok) {
+    std::string tail = splitter.Flush();
+    if (!tail.empty()) {
+      tts_->FeedText(tail);
+    }
+    if (!llm_res.full_text.empty()) {
+      echo_guard_.Update(turn_id_str, llm_res.full_text, /*done=*/true, /*created=*/false);
+    }
+    tts_->Finish(cfg_.tts.request_timeout_ms);
+  }
+
+  if (is_stale()) return;
+
+  // 4. Dynamic Drain timeout based on actual pushed PCM duration + 3000ms buffer.
+  const size_t total_bytes = pushed_pcm_bytes.load(std::memory_order_relaxed);
+  if (total_bytes > 0) {
+    const auto drain_timeout = ComputeDrainTimeout(total_bytes);
+    metrics_.last_drain_timeout_ms.store(static_cast<uint64_t>(drain_timeout.count()),
+                                         std::memory_order_relaxed);
+    bridge_->Drain(play_gen, drain_timeout);
+  }
+
+  if (is_stale()) return;
+  metrics_.turns_completed.fetch_add(1, std::memory_order_relaxed);
+  if (meter_) meter_->RecordTurn();
+  PostEvent(FsmEvent{EventType::kTurnFinished, job.turn_id, "turn_complete"});
+}
+
+}  // namespace xiaoai_plus::cascade

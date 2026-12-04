@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(xiaoai_plus LANGUAGES CXX)
 
 option(XIAOAI_NATIVE_ONLY "Build the native speech frontend without ALSA capture/KWS" OFF)
+option(XIAOAI_CASCADE_HOST_TESTS "Build host-native cascade offline unit tests without sherpa/webrtc" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,14 +37,6 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(nlohmann_json)
 
 FetchContent_Declare(
-  ixwebsocket
-  GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-  GIT_TAG v11.4.5
-)
-set(USE_TLS ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(ixwebsocket)
-
-FetchContent_Declare(
   spdlog
   GIT_REPOSITORY https://github.com/gabime/spdlog.git
   GIT_TAG v1.15.1
@@ -51,6 +44,50 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(spdlog)
 
 find_package(Threads REQUIRED)
+
+set(XIAOAI_CASCADE_OFFLINE_SOURCES
+  src/cascade/cascade_config.cpp
+  src/cascade/cost_meter.cpp
+  src/cascade/vad_endpoint.cpp
+  src/cascade/sentence_splitter.cpp
+  src/cascade/local_intent.cpp
+  src/cascade/cascade_app.cpp
+  src/audio/kws_preprocess.cpp
+)
+
+set(XIAOAI_CASCADE_CORE_SOURCES
+  ${XIAOAI_CASCADE_OFFLINE_SOURCES}
+  src/cascade/https_stream_client.cpp
+  src/cascade/web_search.cpp
+  src/cascade/weather_client.cpp
+  src/cascade/llm_openai_sse.cpp
+  src/cascade/asr_volc_sauc.cpp
+  src/cascade/asr_openai_http.cpp
+  src/cascade/tts_volc_bidi.cpp
+  src/cascade/tts_openai_stream.cpp
+)
+
+if(XIAOAI_CASCADE_HOST_TESTS)
+  add_library(xiaoai_cascade_offline STATIC ${XIAOAI_CASCADE_OFFLINE_SOURCES})
+  target_include_directories(xiaoai_cascade_offline PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(xiaoai_cascade_offline PUBLIC
+    nlohmann_json::nlohmann_json
+    spdlog::spdlog
+    Threads::Threads
+  )
+  add_executable(cascade_offline_tests tests/cascade_offline_tests.cpp)
+  target_link_libraries(cascade_offline_tests PRIVATE xiaoai_cascade_offline)
+  target_compile_options(cascade_offline_tests PRIVATE -UNDEBUG)
+  return()
+endif()
+
+FetchContent_Declare(
+  ixwebsocket
+  GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
+  GIT_TAG v11.4.5
+)
+set(USE_TLS ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(ixwebsocket)
 
 if(XIAOAI_NATIVE_ONLY)
   add_executable(xiaoai_native_probe
@@ -205,6 +242,25 @@ target_link_libraries(xiaoai_plus_speaker PRIVATE xiaoai_plus_core)
 # Fully static binary so it runs on older glibc devices (device has glibc 2.25)
 if(CMAKE_CROSSCOMPILING)
   target_link_options(xiaoai_plus_speaker PRIVATE -static -Wl,-z,noexecstack)
+endif()
+
+# --- cascade AX5 server (new clean ASR+LLM+TTS architecture) ---
+add_library(xiaoai_cascade_core STATIC ${XIAOAI_CASCADE_CORE_SOURCES})
+target_include_directories(xiaoai_cascade_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(xiaoai_cascade_core PUBLIC
+  nlohmann_json::nlohmann_json
+  ixwebsocket::ixwebsocket
+  spdlog::spdlog
+  ${ZLIB_STATIC_LIB}
+  ${SSL_STATIC_LIB}
+  ${CRYPTO_STATIC_LIB}
+  Threads::Threads
+)
+
+add_executable(xiaoai_cascade_server src/cascade_main.cpp)
+target_link_libraries(xiaoai_cascade_server PRIVATE xiaoai_cascade_core xiaoai_plus_core)
+if(CMAKE_CROSSCOMPILING)
+  target_link_options(xiaoai_cascade_server PRIVATE -static -Wl,-z,noexecstack)
 endif()
 
 # --- lightweight LX06 audio/control bridge (no onnxruntime/webrtc/openssl) ---

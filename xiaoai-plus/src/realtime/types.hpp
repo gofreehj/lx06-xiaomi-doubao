@@ -41,6 +41,8 @@ enum class EventId : uint32_t {
   kEndAsr = 400,
   kSayHello = 300,
 
+  kTtsSentenceStart = 350,
+  kTtsSentenceEnd = 351,
   kTtsResponse = 352,
   kTtsEnded = 359,
 

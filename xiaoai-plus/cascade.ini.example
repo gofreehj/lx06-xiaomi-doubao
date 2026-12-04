@@ -1,0 +1,102 @@
+# Redmi AX5 + LX06 级联语音助手配置模板 (chmod 600 cascade.ini)
+# 默认配置：火山引擎全流式标杆链路（首音 1.0~1.5s）
+# 可仅修改 [asr] / [llm] / [tts] 热切至硅基流动或其他 OpenAI 兼容服务商，无需改码。
+
+[bridge]
+mode = server
+listen_addr = 192.168.31.1
+listen_port = 5100
+allowed_client_ip = 192.168.31.85
+token = your_shared_bridge_token
+ca_file = assets/ca-certificates.crt
+
+[wakeup]
+keywords_file = assets/keywords.txt
+tokens_path = assets/tokens.txt
+encoder_path = assets/encoder.onnx
+decoder_path = assets/decoder.onnx
+joiner_path = assets/joiner.onnx
+kws_threshold = 0.12
+exit_playback_threshold = 0.45
+kws_num_threads = 2
+
+[conversation]
+idle_seconds = 8
+short_silence_ms = 450
+long_silence_ms = 650
+max_utterance_seconds = 15
+max_history_turns = 6
+max_history_chars = 2000
+history_ttl_seconds = 300
+usage_dir = /tmp/xiaoai-cascade/usage
+wake_cue_mute_ms = 220
+
+# --- Stage 1: ASR（火山流式 ASR 2.0 标杆主链路） ---
+[asr]
+provider = volc_sauc
+ws_url = wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async
+resource_id = volc.seedasr.sauc.duration
+# 火山双鉴权二选一：api_key 优先；留空时使用 app_id + access_key
+api_key = YOUR_VOLC_SPEECH_KEY
+# app_id =
+# access_key =
+# --- 切换硅基流动 HTTP ASR 示例 ---
+# provider = openai_http
+# base_url = https://api.siliconflow.cn/v1
+# api_key = YOUR_SF_KEY
+# model = FunAudioLLM/SenseVoiceSmall
+
+# --- Stage 2: LLM（统一 OpenAI SSE，支持火山方舟 / 硅基流动 / DeepSeek 等） ---
+[llm]
+provider = openai_sse
+base_url = https://ark.cn-beijing.volces.com/api/v3
+api_key = YOUR_ARK_KEY
+model = doubao-seed-2.0-lite
+# 关闭思考模式（降低延迟与 Token 消耗）
+extra_body_json = {"thinking":{"type":"disabled"}}
+system_prompt = 你是小爱音箱上的语音助手，请用自然、简洁、口语化的中文回答，通常1到3句话，不要使用Markdown或列表。
+max_tokens = 300
+temperature = 0.5
+# --- 切换硅基流动 LLM 示例 ---
+# base_url = https://api.siliconflow.cn/v1
+# api_key = YOUR_SF_KEY
+# model = Qwen/Qwen2.5-7B-Instruct
+# extra_body_json = {"enable_thinking":false}
+
+# --- Stage 3: TTS（火山双向流式 TTS 3.0 标杆主链路） ---
+[tts]
+provider = volc_bidirection
+ws_url = wss://openspeech.bytedance.com/api/v3/tts/bidirection
+resource_id = seed-tts-2.0
+# 火山双鉴权二选一：api_key 优先；留空时使用 app_id + access_key
+api_key = YOUR_VOLC_SPEECH_KEY
+# app_id =
+# access_key =
+voice = zh_female_vv_uranus_bigtts
+sample_rate = 24000
+# 在 AX5 端推流前统一施加（含 0.80 拐点 tanh 软限幅）
+playback_gain = 2.2
+# --- 切换硅基流动 HTTP 流式 TTS 示例（推荐默认 wav 自动识别采样率） ---
+# provider = openai_stream
+# base_url = https://api.siliconflow.cn/v1
+# api_key = YOUR_SF_KEY
+# model = FunAudioLLM/CosyVoice2-0.5B
+# voice = FunAudioLLM/CosyVoice2-0.5B:anna
+# response_format = wav
+
+# --- 可选：厂商中立联网搜索（标准 OpenAI Function Calling -> Tavily） ---
+[web_search]
+enabled = false
+provider = tavily
+url = https://api.tavily.com/search
+api_key = YOUR_TAVILY_KEY
+max_results = 3
+search_depth = basic
+timeout_ms = 6000
+
+# --- 可选：和风天气 3 日预报工具（国内 ~150ms 直连） ---
+[weather]
+enabled = false
+qweather_url = https://your-host.re.qweatherapi.com/v7/weather/3d?key=YOUR_QWEATHER_KEY
+default_location = 117.199,39.0851
+timeout_ms = 5000
