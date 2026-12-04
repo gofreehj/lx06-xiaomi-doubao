@@ -307,16 +307,44 @@ void Ax5BridgeServer::AcceptLoop() {
       continue;
     }
 
+    // Drain any newer queued connections from the same allowed peer so we never
+    // stall on stale half-closed backlog entries after a Wi-Fi blip.
+    int latest_fd = cfd;
+    std::string latest_ip = peer_ip;
+    while (running_.load()) {
+      pollfd drain_pfd{};
+      drain_pfd.fd = listen_fd_;
+      drain_pfd.events = POLLIN;
+      if (poll(&drain_pfd, 1, 0) <= 0) break;
+      sockaddr_in next_peer{};
+      socklen_t next_len = sizeof(next_peer);
+      const int next_fd = accept(listen_fd_, reinterpret_cast<sockaddr*>(&next_peer), &next_len);
+      if (next_fd < 0) break;
+      char next_ip_buf[INET_ADDRSTRLEN]{};
+      inet_ntop(AF_INET, &next_peer.sin_addr, next_ip_buf, sizeof(next_ip_buf));
+      const std::string next_ip(next_ip_buf);
+      if (!bridge_cfg_.allowed_client_ip.empty() && next_ip != bridge_cfg_.allowed_client_ip) {
+        kLog->warn("rejecting bridge connection from unauthorized IP: {}", next_ip);
+        close(next_fd);
+        continue;
+      }
+      kLog->info("dropping stale queued bridge connection from {} in favor of newer reconnect",
+                 latest_ip);
+      close(latest_fd);
+      latest_fd = next_fd;
+      latest_ip = next_ip;
+    }
+
     int one = 1;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    (void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    (void)setsockopt(latest_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(latest_fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
 #ifdef TCP_USER_TIMEOUT
     unsigned int user_timeout_ms = 5000;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+    (void)setsockopt(latest_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
 #endif
 
     // Single-client preemption: if another client is active, close it first (handled sequentially here).
-    RunClientSession(cfd, peer_ip);
+    RunClientSession(latest_fd, latest_ip);
   }
 }
 
@@ -347,7 +375,11 @@ void Ax5BridgeServer::RunClientSession(int client_fd, const std::string& peer_ip
   ack.input_channel = wakeup_cfg_.input_channel;
   ack.stop_key_code = stop_key_cfg_.key_code;
   std::strncpy(ack.stop_key_device, stop_key_cfg_.device.c_str(), sizeof(ack.stop_key_device) - 1);
-  (void)WriteFrame(client_fd, FrameType::kHelloAck, &ack, sizeof(ack), 0, 0, 0, 0, 3000);
+  if (!WriteFrame(client_fd, FrameType::kHelloAck, &ack, sizeof(ack), 0, 0, 0, 0, 3000)) {
+    kLog->warn("bridge client {} failed sending HELLO_ACK", peer_ip);
+    close(client_fd);
+    return;
+  }
 
   if (!ack.accepted) {
     kLog->warn("bridge client {} rejected (token_ok={}, fmt_ok={})", peer_ip, token_ok, fmt_ok);
@@ -483,6 +515,25 @@ void Ax5BridgeServer::ClientReadLoop(int client_fd) {
   while (running_.load() && client_alive_.load()) {
     if (!ReadFrame(client_fd, &hdr, &payload, 3000)) {
       if (!running_.load() || !client_alive_.load()) break;
+      // Distinguish peer EOF/error from a benign poll timeout so half-closed
+      // connections exit immediately instead of spinning for 10s.
+      uint8_t peek = 0;
+      const ssize_t pr = recv(client_fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        kLog->info("bridge client closed connection (peer EOF/reset)");
+        break;
+      }
+      // Single-client preemption: if a newer reconnect is already waiting on listen_fd_
+      // and this session has been silent > 2s, yield immediately instead of waiting 10s.
+      if (listen_fd_ >= 0 && NowMs() - last_rx_ms_.load() > 2000) {
+        pollfd lpfd{};
+        lpfd.fd = listen_fd_;
+        lpfd.events = POLLIN;
+        if (poll(&lpfd, 1, 0) > 0) {
+          kLog->warn("preempting silent bridge session for waiting reconnect");
+          break;
+        }
+      }
       if (NowMs() - last_rx_ms_.load() <= 10000) continue;
       kLog->warn("bridge client heartbeat timeout (>10s)");
       break;
