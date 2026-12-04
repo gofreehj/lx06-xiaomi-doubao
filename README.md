@@ -1,6 +1,10 @@
 # lx06-xiaomi-doubao
 
-让**老款小米小爱音箱 Pro（型号 `LX06`，黑色立式 6 麦版）**原生接入**豆包端到端实时语音（火山引擎 O2 协议 + 联网搜索）**，同时完整保留原版“小爱同学”双唤醒共存、远场 6 麦全精度拾音、播报中打断继续听、喊“小爱同学”秒退豆包模式。
+让**老款小米小爱音箱 Pro（型号 `LX06`，黑色立式 6 麦版）**原生接入 AI 语音对话，同时完整保留原版“小爱同学”双唤醒共存、远场 6 麦全精度拾音、播报中打断继续听、喊“小爱同学”秒退接管。
+
+现提供两套云端语音架构（均 100% 复用同一套 LX06 轻量音频代理 `lx06_audio_bridge`）：
+- **低成本全流式级联架构（主力推荐，`xiaoai_cascade_server`）**：`ASR + LLM + TTS` 解耦自由混搭（标杆默认：火山流式 ASR 2.0 + 火山方舟 `doubao-seed-2-1-lite-260915` + 火山双向 TTS 3.0，支持 `cascade.ini` 一键切换任意 OpenAI 兼容厂商），内置**和风天气**与**百度千帆 / Tavily 联网搜索**工具调用、0 ms 内存预热提示音（“在呢”/“稍等”）、256 ms 启动预缓冲零卡顿播报，成本大幅低于端到端实时语音。
+- **豆包端到端实时语音架构（经典版，`xiaoai_plus_speaker`）**：火山引擎 O2 实时语音协议 + 原生联网搜索。
 
 > ⚠️ **风险提示**：改造音箱需要开启 SSH（通常涉及刷写解锁分区），存在一定风险且会失去官方保修。本仓库**仅包含开源音箱端源码、配置模板与脚本，不分发任何小米原厂固件、模型权重、证书或 API 密钥**，请自行评估并承担操作风险。
 
@@ -68,21 +72,29 @@ lx06-xiaomi-doubao/
 ├── docs/
 │   ├── LX06_AUDIO_ANALYSIS.md         # LX06 6 麦音频架构与优化原理深度分析
 │   ├── AX5_SPLIT_ARCHITECTURE_PLAN.md # LX06 + Redmi AX5 双端协同架构方案与实测记录
-│   └── AX5_PLAN_CROSS_REVIEW.md       # 双端架构交叉审查报告
+│   ├── AX5_PLAN_CROSS_REVIEW.md       # 双端架构交叉审查报告
+│   ├── AX5_CASCADE_ARCHITECTURE.md    # 低成本全流式 ASR+LLM+TTS 级联架构设计（主力）
+│   └── CASCADE_E2E_BENCH_DESIGN.md    # 零硬件黑盒 E2E 集成测试与性能埋点方案
 ├── scripts/
+│   ├── build_ax5_cascade.sh           # [主力] Docker ARMv7 级联服务端交叉编译与打包脚本
+│   ├── init_ax5_cascade.sh            # [主力] Redmi AX5 级联版开机守护脚本
+│   ├── run_cascade_e2e.sh             # [主力] 零硬件黑盒 E2E 压测与跨厂商 --diff 对比脚本
+│   ├── build_ax5_split.sh             # Docker ARMv7 双端协同版（O2 实时版）交叉编译脚本
+│   ├── init_ax5.sh                    # Redmi AX5 O2 实时版开机守护脚本
+│   ├── init_lx06_bridge.sh            # LX06 轻量音频代理开机守护脚本（/data/init.sh）
 │   ├── build_lx06.sh                  # Docker ARMv7 单机版一键交叉编译脚本
-│   ├── init_lx06.sh                   # LX06 单机版开机自启与 RAM 守护脚本模板（/data/init.sh）
-│   ├── build_ax5_split.sh             # Docker ARMv7 双端协同版一键交叉编译脚本
-│   ├── init_ax5.sh                    # Redmi AX5 算力端开机守护脚本
-│   └── init_lx06_bridge.sh            # LX06 轻量音频代理开机守护脚本（/data/init.sh）
-└── xiaoai-plus/                       # 音箱端 C++ 完整源码
+│   └── init_lx06.sh                   # LX06 单机版开机自启与 RAM 守护脚本模板
+└── xiaoai-plus/                       # 音箱端与 AX5 端 C++ 完整源码
     ├── CMakeLists.txt
     ├── armv7-linux-gnueabihf.cmake    # ARMv7 交叉编译工具链定义
-    ├── config.ini.example             # LX06 中文联网版配置模板（不含密钥）
+    ├── cascade.ini.example            # [主力] 级联版配置模板（多厂商 + 天气/搜索，不含密钥）
+    ├── config.ini.example             # O2 实时版配置模板（不含密钥）
     ├── keywords/
     │   └── keywords_doubao_repeat_end.txt  # 优化后的双层唤醒词 + 退出词表
-    ├── src/                           # 音箱端 C++ 源码
-    ├── tests/                         # 单元测试源码
+    ├── src/
+    │   ├── cascade/                   # 级联版核心模块（ASR/LLM/TTS/VAD/切句/工具/计量/FSM）
+    │   └── ...                        # 桥接/音频前端/KWS/O2 实时核心源码
+    ├── tests/                         # 离线单元测试与黑盒 E2E 基准（cascade_e2e_bench）
     └── toolchain/                     # Docker 构建与 sherpa-onnx 静态编译脚本/补丁
 ```
 
@@ -203,15 +215,68 @@ xiaoai-lx06.tar.gz
 
 ---
 
+## 主力推荐方案：AX5 低成本全流式级联语音助手（`xiaoai_cascade_server`）
+
+在完全复用 LX06 `lx06_audio_bridge`（**零改动音箱端**）的前提下，我们在 AX5 端全新实现了面向日常高频对话的低成本 `ASR + LLM + TTS` 级联架构（完整设计见 [docs/AX5_CASCADE_ARCHITECTURE.md](docs/AX5_CASCADE_ARCHITECTURE.md)）：
+
+### 核心特性与实测表现
+- **全流式并行低延迟**：VAD 端点判停（`450 ms / 650 ms` 动态尾静音）后，TTS WebSocket 握手与 LLM SSE 流式生成并行执行（`TTS_Wait = 0 ms`），首句 `>= 6` 字即发射合成、后续句 `>= 12` 字平滑断句；典型热态判停到开口约 `1.3–1.8 s`。
+- **多厂商自由混搭**：
+  - 标杆主链路：火山流式 ASR 2.0（`volc_sauc`）+ 火山方舟 `doubao-seed-2-1-lite-260915`（`openai_sse`，关闭思考模式）+ 火山双向流式 TTS 3.0（`volc_bidirection`）；
+  - 可插拔兼容插件：`openai_http` ASR（如硅基流动 `SenseVoiceSmall`）与 `openai_stream` TTS（如 `CosyVoice2` / 任意 OpenAI `/audio/speech` 接口），仅改 `cascade.ini` 即可切换。
+- **实用工具调用与 0 ms 内存过渡语**：
+  - 内置 `get_weather`（和风天气 3 日预报，自动 Gzip 解压，约 `150–200 ms`）与 `web_search`（优先国内直连百度千帆 `v2/ai_search/web_search`，约 `800 ms`，也兼容 Tavily）；
+  - 启动时将“在呢”与“稍等”预热缓存至 RAM（0 闪存占用），触发联网/查天气工具时 0 ms 播报“稍等”并在后台异步 `Drain` 收口，零阻塞并发工具调用。
+- **零卡顿播放与防重连活锁**：
+  - AX5 桥接下行强制 `kFlagNotify` 杜绝 64 KB 流控 credit 泄漏 + `256 ms`（`12,288 B`）启动预缓冲 + 固定 `4096 B`（85 ms）整块推流，连续 20+ 秒长回复中途 **0 次 `aplay underrun`**；
+  - `Ax5BridgeServer` 区分对端 EOF 与超时并排空过期 backlog，杜绝 Wi-Fi 抖动后的重连错位活锁。
+- **严格资源与成本护栏**：
+  - AX5 实测 `VmRSS ~32–45 MB`，净可用内存 `65–74 MB`，`/data` 剩余 `>= 10 MB`；
+  - 本地 0 ms 拦截音量调节/退出/噪词，按日将 ASR 秒数、LLM Token 与 TTS 字数写入 `/tmp/xiaoai-cascade/usage/YYYY-MM-DD.json`。
+
+### 级联版编译、部署与黑盒验证
+
+1. **零硬件黑盒 E2E 集成测试（开发机 15 秒验证全链路与打断）**：
+   ```bash
+   # 复制配置模板并填入本地测试密钥（.local/ 已在 .gitignore，不会被提交）
+   cp xiaoai-plus/cascade.ini.example .local/bench-volc-baidu.ini
+   chmod 600 .local/bench-volc-baidu.ini
+
+   # 自动合成/缓存测试语音并跑通 S0-S7 全链路（含播报流控/攒包硬断言与打断恢复）
+   bash scripts/run_cascade_e2e.sh -c .local/bench-volc-baidu.ini --tag volc_baidu
+
+   # 对比两套不同模型/厂商的延迟报告
+   bash scripts/run_cascade_e2e.sh --diff .local/bench-reports/A.json .local/bench-reports/B.json
+   ```
+   详见 [docs/CASCADE_E2E_BENCH_DESIGN.md](docs/CASCADE_E2E_BENCH_DESIGN.md)。
+
+2. **交叉编译 AX5 ARMv7 级联固件**：
+   ```bash
+   BUILD_JOBS=2 bash scripts/build_ax5_cascade.sh
+   ```
+   产物：`xiaoai-plus/dist/xiaoai-cascade-bin.tar.bz2`（约 `9.4 MB`）。
+
+3. **部署到 Redmi AX5（与现有 LX06 `lx06_audio_bridge` 无缝对接）**：
+   - 将 `xiaoai-cascade-bin.tar.bz2`、`scripts/init_ax5_cascade.sh`（`chmod +x`）及填写好密钥的 `cascade.ini`（`chmod 600`）上传至 AX5 `/data/xiaoai-plus/`（保留原有的 `xiaoai-lx06-data.tar.bz2` 模型/证书包，删除旧版 `xiaoai-lx06-bin.tar.bz2` 以保持 `/data` 剩余 `>= 10 MB`）；
+   - 将 `/etc/basic_settings/my_script.sh` 中的自启命令指向 `/data/xiaoai-plus/init_ax5_cascade.sh start`；
+   - 常用运维命令：
+     ```sh
+     /data/xiaoai-plus/init_ax5_cascade.sh status
+     /data/xiaoai-plus/init_ax5_cascade.sh restart
+     tail -f /tmp/xiaoai-cascade.log
+     cat /tmp/xiaoai-cascade/usage/$(date +%Y-%m-%d).json
+     ```
+
+---
+
 ## 日常使用说明
 
-- **唤醒豆包**：喊 **“豆包豆包”**
-  - 喊完停住 → 回复“在呢”，蓝灯常亮等待提问；
-  - 喊完直接连着问（如“豆包豆包，今天天气怎么样”）→ 跳过“在呢”直接回答。
-- **播报中打断继续问**：豆包说话时再喊 **“豆包豆包”** → 立刻停播、“叮”一声继续听新问题（保留上下文）。
-- **调音量**：按音箱顶部 `+` / `-` 键，或直接说“大声一点 / 小声一点”。
-- **退出豆包**：说 **“再见 / 拜拜 / 退下吧 / 停止 / 关闭”**，或超过 `idle_seconds`（默认 120 秒）无对话自动退出。
-- **切换回原版小爱**：任何时候（包括豆包正在说话时）直接喊 **“小爱同学”** → 豆包自动停播退出，交给原版小爱接管；2 秒后可再次喊“豆包豆包”。
+- **唤醒豆包**：喊 **“豆包豆包”** → 0 ms 回复“在呢”，蓝灯常亮等待提问（O2 实时版支持喊完连说直接跳过“在呢”）。
+- **查天气 / 联网查询**：直接问“今天天气怎么样”或“今天天津限行尾号是多少”→ 立即播报“稍等”并并发查询后口语化播报。
+- **播报中打断继续问**：豆包说话时再喊 **“豆包豆包”** → 毫秒级停播并继续听新问题（保留多轮上下文）。
+- **调音量**：按音箱顶部 `+` / `-` 键，或直接说“大声一点 / 小声一点”（本地 0 ms 执行，不消耗云端额度）。
+- **退出豆包**：说 **“再见 / 拜拜 / 退下吧 / 停止 / 关闭”**，或超过 `idle_seconds` 无对话自动退出。
+- **切换回原版小爱（如放音乐）**：任何时候（包括豆包正在说话时）直接喊 **“小爱同学”** → 豆包自动停播退出，交给原版小爱接管；2 秒后可再次喊“豆包豆包”。
 
 ---
 
