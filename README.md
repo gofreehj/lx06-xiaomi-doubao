@@ -66,10 +66,15 @@ lx06-xiaomi-doubao/
 ├── LICENSE                            # MIT 许可证（保留上游版权）
 ├── THIRD_PARTY.md                     # 第三方组件来源与许可说明
 ├── docs/
-│   └── LX06_AUDIO_ANALYSIS.md         # LX06 6 麦音频架构与优化原理深度分析
+│   ├── LX06_AUDIO_ANALYSIS.md         # LX06 6 麦音频架构与优化原理深度分析
+│   ├── AX5_SPLIT_ARCHITECTURE_PLAN.md # LX06 + Redmi AX5 双端协同架构方案与实测记录
+│   └── AX5_PLAN_CROSS_REVIEW.md       # 双端架构交叉审查报告
 ├── scripts/
-│   ├── build_lx06.sh                  # Docker ARMv7 一键交叉编译脚本
-│   └── init_lx06.sh                   # LX06 开机自启与 RAM 守护脚本模板（/data/init.sh）
+│   ├── build_lx06.sh                  # Docker ARMv7 单机版一键交叉编译脚本
+│   ├── init_lx06.sh                   # LX06 单机版开机自启与 RAM 守护脚本模板（/data/init.sh）
+│   ├── build_ax5_split.sh             # Docker ARMv7 双端协同版一键交叉编译脚本
+│   ├── init_ax5.sh                    # Redmi AX5 算力端开机守护脚本
+│   └── init_lx06_bridge.sh            # LX06 轻量音频代理开机守护脚本（/data/init.sh）
 └── xiaoai-plus/                       # 音箱端 C++ 完整源码
     ├── CMakeLists.txt
     ├── armv7-linux-gnueabihf.cmake    # ARMv7 交叉编译工具链定义
@@ -147,6 +152,53 @@ xiaoai-lx06.tar.gz
    ```sh
    /data/init.sh &
    tail -f /tmp/xiaoai-plus.log
+   ```
+
+---
+
+## 进阶部署方案：LX06 + Redmi AX5 路由器双端协同（防 OOM / 零修改原厂配置）
+
+在保留 LX06 全部原厂小米服务（`mico_aivs_lab`、`idmruntime`、`mediaplayer` 等）的情况下，音箱总物理内存仅 `115 MB`（无 Swap），单机加载 `18 MB` 二进制与 ONNX 模型极易触发 OOM Killer。
+
+本仓库新增了 **LX06 轻量前端代理 + Redmi AX5 算力主控** 双端协同方案（详细设计与实测见 [docs/AX5_SPLIT_ARCHITECTURE_PLAN.md](docs/AX5_SPLIT_ARCHITECTURE_PLAN.md)）：
+
+- **LX06 音箱端（`lx06_audio_bridge`，`1.0 MB`，运行内存仅 `~2.2 MB`）**：保留 48k→16k Kaiser FIR 降采样、6 麦空间波束成形、`SubbandAec` 播报打断消回声、`aplay` 播音、`ubus` 三态灯环、语音调音量、暂停原厂音乐与原生“小爱同学”秒退监听；通过局域网 TCP 无损推送 `16 kHz / 3ch` PCM（`768 kbps`），不修改任何原厂配置。
+- **Redmi AX5 路由器端（`xiaoai_plus_speaker`，`bridge.mode = server`）**：运行 `WebRTC APM`、`KwsAgc`、`Sherpa-ONNX` Zipformer 唤醒、火山引擎 O2 WebSocket TLS 与 512 块信用流控播放队列（限制音箱本地缓存 `<= 1.5s`，彻底杜绝长故事撑爆音箱内存）。
+
+### 双端快速编译与部署
+
+1. **编译双端产物**：
+   ```bash
+   bash scripts/build_ax5_split.sh
+   ```
+   产物：`xiaoai-plus/build-armv7/xiaoai_plus_speaker`（AX5 端）与 `xiaoai-plus/build-armv7/lx06_audio_bridge`（LX06 端，`~1.0 MB`）。
+2. **部署 AX5 路由器端**：
+   - 将 `xiaoai_plus_speaker` 打包为 `xiaoai-lx06-bin.tar.bz2`，将模型与根证书打包为 `xiaoai-lx06-data.tar.bz2`，上传至 AX5 `/data/xiaoai-plus/`（`/data` 仍余 `>= 10 MB`）。
+   - 在 AX5 `/data/xiaoai-plus/config.ini`（权限 `600`）中追加 `[bridge]` 配置节并把 `usage_dir` 指向 `/tmp/xiaoai-plus/usage`：
+     ```ini
+     [conversation]
+     usage_dir = /tmp/xiaoai-plus/usage
+
+     [bridge]
+     mode = server
+     listen_addr = 192.168.31.1
+     listen_port = 5100
+     allowed_client_ip = 192.168.31.85
+     token = your_shared_bridge_token
+     ```
+   - 上传 `scripts/init_ax5.sh` 至 `/data/xiaoai-plus/init_ax5.sh`（`chmod +x`），并在 `/etc/basic_settings/my_script.sh` 末尾追加开机自启钩子。
+3. **部署 LX06 音箱端**：
+   - 上传 `lx06_audio_bridge` 至 `/data/xiaoai-plus/lx06_audio_bridge`（`chmod +x`），将共享 `token` 写入 `/data/xiaoai-plus/bridge.token`（`chmod 600`）。
+   - 上传 `scripts/init_lx06_bridge.sh` 至 `/data/init.sh`（`chmod +x`，`/etc/rc.local` 原生调用）。
+4. **日常运维**：
+   ```sh
+   # AX5 查看状态 / 重启 / 实时日志
+   /data/xiaoai-plus/init_ax5.sh status
+   /data/xiaoai-plus/init_ax5.sh restart
+   tail -f /tmp/xiaoai-ax5.log
+
+   # LX06 实时日志
+   tail -f /tmp/xiaoai-bridge.log
    ```
 
 ---
