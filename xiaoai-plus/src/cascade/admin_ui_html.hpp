@@ -96,7 +96,6 @@ pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8p
         <div class="stat"><div class="k">服务内存 (VmRSS)</div><div class="v" id="sRss">-</div></div>
       </div>
       <div class="row">
-        <button onclick="doAction('clear_history')">清空对话记忆</button>
         <button class="warn" onclick="doAction('restart')">重启服务</button>
         <button class="sm" style="margin-left:auto" onclick="loadStatus()">刷新</button>
       </div>
@@ -126,16 +125,6 @@ pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8p
       </div>
       <label class="fl"><span>系统人设 (system_prompt)</span><span class="tag hot">热生效</span></label>
       <textarea id="q_prompt" oninput="syncQuick('llm','system_prompt',this.value)"></textarea>
-      <div class="split">
-        <div>
-          <label class="fl"><span>播报音量增益 playback_gain</span><span class="tag hot">热生效</span></label>
-          <input id="q_gain" type="number" step="0.1" min="0.5" max="4.0" oninput="syncQuick('tts','playback_gain',+this.value)">
-        </div>
-        <div>
-          <label class="fl"><span>静默退出 idle_seconds (秒)</span><span class="tag hot">热生效</span></label>
-          <input id="q_idle" type="number" min="3" max="300" oninput="syncQuick('conversation','idle_seconds',parseInt(this.value,10))">
-        </div>
-      </div>
       <div class="row">
         <button class="pri" onclick="saveAll(false)">保存热生效 <span class="dirtyBadge"></span></button>
       </div>
@@ -157,7 +146,7 @@ pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8p
   <!-- Tab 3: 对话与日志 -->
   <div id="tab_logs" class="hide">
     <div class="card">
-      <h2><span>最近 20 轮对话与分段耗时</span><button class="sm" onclick="loadTurns()">刷新</button></h2>
+      <h2><span>最近 20 轮对话与分段耗时</span><div style="display:flex;gap:6px"><button class="sm" onclick="doAction('clear_history')">清空上下文记忆</button><button class="sm" onclick="loadTurns()">刷新</button></div></h2>
       <div id="turnsBox" style="color:var(--muted);font-size:12px">暂无记录</div>
     </div>
     <div class="card">
@@ -306,8 +295,6 @@ async function loadCfg(){
   const c=await api('/api/config');
   origMap={}; dirtyMap={}; updateDirtyBadge();
   document.getElementById('q_prompt').value=c.llm.system_prompt||'';
-  document.getElementById('q_gain').value=c.tts.playback_gain;
-  document.getElementById('q_idle').value=c.conversation.idle_seconds;
   highlightPreset(c.llm.system_prompt||'');
 
   const box=document.getElementById('groupsBox');
@@ -344,8 +331,6 @@ function onField(g,k,t,el){
   else if(t==='number') val=parseFloat(val);
   markField(g,k,val,el);
   if(g==='llm'&&k==='system_prompt'){document.getElementById('q_prompt').value=val;highlightPreset(val);}
-  if(g==='tts'&&k==='playback_gain') document.getElementById('q_gain').value=val;
-  if(g==='conversation'&&k==='idle_seconds') document.getElementById('q_idle').value=val;
 }
 
 async function saveAll(andRestart){
