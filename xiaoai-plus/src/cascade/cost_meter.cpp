@@ -1,7 +1,10 @@
 #include "cascade/cost_meter.hpp"
 
+#include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <ctime>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -122,6 +125,73 @@ void CostMeter::RecordTurn() {
 DailyUsageSnapshot CostMeter::Snapshot() const {
   std::lock_guard<std::mutex> lock(mu_);
   return current_;
+}
+
+std::vector<DailyUsageSnapshot> CostMeter::RecentDays(size_t max_days) const {
+  std::vector<DailyUsageSnapshot> list;
+  DailyUsageSnapshot today_snap;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    today_snap = current_;
+  }
+  if (usage_dir_.empty()) {
+    list.push_back(today_snap);
+    return list;
+  }
+
+  DIR* dir = ::opendir(usage_dir_.c_str());
+  if (!dir) {
+    list.push_back(today_snap);
+    return list;
+  }
+
+  std::vector<std::string> dates;
+  struct dirent* ent = nullptr;
+  while ((ent = ::readdir(dir)) != nullptr) {
+    std::string name(ent->d_name);
+    // Match YYYY-MM-DD.json (15 chars)
+    if (name.size() == 15 && name[4] == '-' && name[7] == '-' &&
+        name.compare(10, 5, ".json") == 0) {
+      dates.push_back(name.substr(0, 10));
+    }
+  }
+  ::closedir(dir);
+
+  std::sort(dates.rbegin(), dates.rend());  // newest first
+  // Prune files older than 14 days to keep /tmp bounded.
+  for (size_t i = 14; i < dates.size(); ++i) {
+    const std::string old_path = usage_dir_ + "/" + dates[i] + ".json";
+    ::unlink(old_path.c_str());
+  }
+
+  bool has_today = false;
+  for (size_t i = 0; i < dates.size() && list.size() < max_days; ++i) {
+    if (dates[i] == today_snap.date) {
+      list.push_back(today_snap);
+      has_today = true;
+      continue;
+    }
+    const std::string path = usage_dir_ + "/" + dates[i] + ".json";
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) continue;
+    try {
+      nlohmann::json j = nlohmann::json::parse(ifs);
+      DailyUsageSnapshot s;
+      s.date = dates[i];
+      s.turns = j.value("turns", 0ULL);
+      s.asr_audio_ms = j.value("asr_audio_ms", 0ULL);
+      s.llm_prompt_tokens = j.value("llm_prompt_tokens", 0ULL);
+      s.llm_completion_tokens = j.value("llm_completion_tokens", 0ULL);
+      s.tts_chars = j.value("tts_chars", 0ULL);
+      list.push_back(std::move(s));
+    } catch (...) {
+    }
+  }
+  if (!has_today) {
+    list.insert(list.begin(), today_snap);
+    if (list.size() > max_days) list.resize(max_days);
+  }
+  return list;
 }
 
 }  // namespace xiaoai_plus::cascade

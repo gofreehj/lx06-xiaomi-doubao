@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace xiaoai_plus::cascade {
 
@@ -26,6 +27,7 @@ class CostMeter {
   void RecordTurn();
 
   DailyUsageSnapshot Snapshot() const;
+  std::vector<DailyUsageSnapshot> RecentDays(size_t max_days = 7) const;
 
  private:
   void RotateIfNeededLocked(const std::string& today);

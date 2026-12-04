@@ -316,7 +316,9 @@ xiaoai-plus/src/
 │   ├── tts_provider.hpp               # TtsProvider 抽象接口
 │   ├── tts_volc_bidi.{hpp,cpp}        # [Phase 2] 火山双向流式 TTS 3.0 (24k PCM 直推)
 │   ├── tts_openai_stream.{hpp,cpp}    # [Phase 3] OpenAI / 硅基流动流式 TTS (2句预取 -> 24k PCM)
-│   ├── cost_meter.{hpp,cpp}           # 本地按日用量计量（ASR秒 / LLM Token / TTS字符 -> /tmp）
+│   ├── cost_meter.{hpp,cpp}           # 本地按日用量计量（ASR秒 / LLM Token / TTS字符 -> /tmp，支持近7天汇总）
+│   ├── admin_http_server.{hpp,cpp}    # 内嵌单线程 LAN Web 控制台（Group KV 配置 / 热更新 / 近7天用量 / 日志）
+│   ├── admin_ui_html.hpp              # 手机端 3-Tab 单页控制台 UI（内嵌零外部资源）
 │   └── cascade_app.{hpp,cpp}          # 单 Owner 4 态 FSM + 音频解耦队列 + 动态 Drain 调度
 └── [100% 复用已有已验证组件]
     ├── bridge/lx06_bridge_main.cpp    # LX06 音箱端（零改动）

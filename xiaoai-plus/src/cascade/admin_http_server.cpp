@@ -332,7 +332,20 @@ AdminHttpServer::HttpResponse AdminHttpServer::HandleStatus() {
   ReadProcMemoryMb(&mem_avail_mb, &vm_rss_mb);
 
   DailyUsageSnapshot usage;
-  if (meter_) usage = meter_->Snapshot();
+  nlohmann::json recent_usage = nlohmann::json::array();
+  if (meter_) {
+    usage = meter_->Snapshot();
+    for (const auto& d : meter_->RecentDays(7)) {
+      recent_usage.push_back({
+          {"date", d.date},
+          {"turns", d.turns},
+          {"asr_audio_ms", d.asr_audio_ms},
+          {"llm_prompt_tokens", d.llm_prompt_tokens},
+          {"llm_completion_tokens", d.llm_completion_tokens},
+          {"tts_chars", d.tts_chars},
+      });
+    }
+  }
 
   int s32_shift = 12;
   {
@@ -354,6 +367,7 @@ AdminHttpServer::HttpResponse AdminHttpServer::HandleStatus() {
         {"llm_prompt_tokens", usage.llm_prompt_tokens},
         {"llm_completion_tokens", usage.llm_completion_tokens},
         {"tts_chars", usage.tts_chars}}},
+      {"recent_usage", std::move(recent_usage)},
   };
   return HttpResponse{200, "application/json; charset=utf-8", j.dump()};
 }

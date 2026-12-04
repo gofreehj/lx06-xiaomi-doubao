@@ -626,12 +626,22 @@ void TestCostMeter() {
     assert(snap.llm_completion_tokens >= 45);
     assert(snap.tts_chars >= 38);
   }
-  // Reload from disk in a fresh instance
+  // Reload from disk in a fresh instance + verify RecentDays(7)
   CostMeter reloaded(dir);
   auto snap2 = reloaded.Snapshot();
   assert(snap2.turns >= 1);
   assert(snap2.asr_audio_ms >= 3200);
   assert(snap2.tts_chars >= 38);
+  // Seed a historical day file and verify RecentDays returns both sorted newest-first
+  const std::string prev_file = dir + "/2026-12-03.json";
+  {
+    std::ofstream ofs(prev_file);
+    ofs << R"({"date":"2026-12-03","turns":5,"asr_audio_ms":9000,"llm_prompt_tokens":100,"llm_completion_tokens":40,"tts_chars":60})";
+  }
+  auto days = reloaded.RecentDays(7);
+  assert(days.size() >= 2);
+  assert(days[0].date == snap2.date);
+  ::unlink(prev_file.c_str());
   const std::string f = dir + "/" + snap2.date + ".json";
   ::unlink(f.c_str());
   ::rmdir(dir.c_str());
@@ -688,6 +698,12 @@ password = test_admin_pwd
   assert(rget.find("200 OK") != std::string::npos);
   assert(rget.find("secret_ark_abcdef99") == std::string::npos);
   assert(rget.find("****ef99") != std::string::npos);
+  assert(rget.find("\"groups\"") != std::string::npos);
+
+  const std::string rstat = srv.HandleRawHttpForTest(
+      "GET /api/status HTTP/1.1\r\nX-Admin-Token: test_admin_pwd\r\n\r\n");
+  assert(rstat.find("200 OK") != std::string::npos);
+  assert(rstat.find("\"recent_usage\"") != std::string::npos);
 
   // 3. POST /api/config with masked key + updated prompt & gain -> hot update, secret preserved, 0600 perms
   const std::string body = R"({"llm":{"system_prompt":"英语陪练","api_key":"****ef99"},"tts":{"playback_gain":2.5}})";
