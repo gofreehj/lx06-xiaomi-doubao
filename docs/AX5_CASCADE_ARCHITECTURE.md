@@ -165,9 +165,9 @@ class AsrProvider {
   - 可选开启模型原厂联网搜索（如方舟联网插件 / 千问 `"enable_search":true`），**无需 Function Calling 二次往返**。
 - **上下文成本硬护栏与时间注入**：历史最多保留 **6 轮 / 2000 字符 / 5 分钟 TTL**，系统提示词控制在 150 字以内，约束“口语化、1–3 句简洁回复、禁 Markdown/列表”。由于精简掉了 Function Calling 工具链，每轮构造用户消息时自动前置注入本地系统时间（如 `【当前时间：2026-12-04 星期五 14:00】`，AX5 启动脚本确保 `TZ=CST-8`），零成本解决日期/星期/时间问答。
 - **增量流式切句器 `SentenceSplitter`**：
-  - 首句：**≥ 6 字**遇到 `，、。！？；:,!?;` 立即发射，压低首音延迟；
-  - 后续句：按 `。！？；\n` 或上限 40 字自然断句；
-  - 自动剥离 Markdown 符号（`*#`）、URL 与 Emoji，且同步将输出文本送入 `ExitEchoGuard`。
+  - 首句：**`first_min_chars = 6`**，遇到 `，、。！？；:,!?;` 立即发射，压低首音延迟；
+  - 后续句：**`next_min_chars = 12`** 遇到硬标点 `。！？\n` 或达到 **`max_clause_chars = 36`** 软标点上限断句，避免 2–5 字短语频繁切分触发 TTS 句间停顿抖动；
+  - 自动剥离 Markdown 符号（`*#`）、URL（跳过 `https://` 与 `12:30` 中的 `:`）与 Emoji，且同步将输出文本送入 `ExitEchoGuard`。
 
 ### 4.4 Stage 3：`TtsProvider`（单轮连续 24kHz PCM 流直推）
 
@@ -193,6 +193,19 @@ class TtsProvider {
 |---|---|---|
 | **`VolcBidirectionTts`**（Phase 2 主链路） | 火山豆包语音合成 3.0 双向流式 | `wss://openspeech.bytedance.com/api/v3/tts/bidirection`，支持火山双鉴权（优先 `X-Api-Key`；留空回退 `X-Api-App-Key` + `X-Api-Access-Key`）+ `X-Api-Resource-Id: seed-tts-2.0` + `X-Api-Connect-Id`。复用并扩展 `frame_codec`（补齐 `350 TTSSentenceStart`、`351 TTSSentenceEnd`、`352 TTSResponse`、`152 SessionFinished`）：发送 `StartConnection(1)` → `StartSession(100)`（按 TTS 3.0 规范传 `req_params.audio_params: {"format":"pcm","sample_rate":24000}` 与 `speaker`）→ 每句发 `TaskRequest(200)` → `FinishSession(102)`；收到 `352` 原始 24kHz PCM 经 AX5 端统一 `playback_gain`（`0.80` 拐点 `tanh` 软限幅）后直接推入同一 `generation`。 |
 | **`OpenAiStreamTts`**（Phase 3 插件） | 硅基流动（`FunAudioLLM/CosyVoice2-0.5B` 等）、蚂蚁百灵、OpenAI、自建 Edge-TTS 网关 | 内部维护 2 句有界预取队列 + **1 条独立消费线程**（`FeedText` 仅入队，绝不阻塞 `TurnPipelineThread` 读取 LLM SSE），顺序通过 Keep-Alive `PostBinaryStream("{base_url}/audio/speech")` 请求合成。**默认优先请求 `response_format = wav`**（自动解析前 44B WAV 头中的真实 `sample_rate` 与 `channels` 并兼容 `0x7FFFFFFF` 流式长度，再经 `pcm_resampler` 实时转 24kHz mono 并统一施加 `playback_gain` + `tanh` 软限幅后连续推送至同一 `generation`）；仅在服务端明确不支持 `wav` 时切为显式 `pcm` + `sample_rate`。 |
+
+### 4.5 AX5 下行播放抗抖动与桥接流控闭环（零改 LX06，防 `aplay` underrun）
+
+针对 LX06 `AplayPlayer` 在空队列时进入 `WaitAudible()`（约 280–350 ms 管道排空等待）及 `!item.notify` 跳过 `OnLocalChunkProcessed` 的既有行为，AX5 端通过 4 项闭环约束实现零 `underrun` 播放（零改动 LX06）：
+
+1. **桥接协议层强制回 ACK（永绝 Credit 泄漏）**：
+   - AX5 `Ax5BridgeServer::ClientWriteLoop` 下发每一帧 `kAudioDown` 时**始终置位 `kFlagNotify`**，确保 LX06 对包括唤醒 `"在呢"`、工具 `"稍等"` 在内的所有音频块都必定回传 `kChunkAck` 归还 64 KB 流控窗口（`avail_credits_bytes_`）并弹出 `inflight_chunks_`；AX5 上层回调仍按 `matched.notify` 决定是否触发，向后兼容旧版逻辑。
+2. **256 ms 启动预缓冲（Pre-roll）+ 固定 4096 B 攒包**：
+   - `CascadeApp::ExecuteTurnJob` 在正文首播前先于内存缓冲攒满 **`12,288 B`（256 ms @ 24kHz mono S16_LE）** 再以固定 **`4096 B`（85 ms）** 整块连续推给 LX06，保证 LX06 `AplayPlayer` 队列非空、`WaitAudible()` 0 ms 穿透并为 ALSA 建立抗网络抖动水库；短于 256 ms 的短句与末段尾包在 `tts_->Finish()` 返回后统一冲刷。
+3. **工具过渡语 `"稍等"` 异步 `Drain` 独立收口**：
+   - `on_tool_start` 推完 RAM 预热的 `"稍等"` PCM 后，立即在后台异步发起 `bridge_->Drain(play_gen, cue_timeout)`（不阻塞并发执行的 `get_weather` / `web_search` 与 LLM Round 1），让 LX06 自然播完 `"稍等"` 并优雅关闭 `aplay` 管道；正文攒满 256 ms Pre-roll 准备写入首块前自动 `join()` 该异步 Drain，彻底消除工具等待期 1–2 s 空洞引发的 `aplay underrun`，且被打断时由 `Interrupt()` 毫秒级唤醒退出。
+4. **平滑后续切句**：
+   - 配合 4.3 节 `SentenceSplitter`（`first_min_chars = 6`、`next_min_chars = 12`、`max_clause_chars = 36`），兼顾首音速度与后续长句合成连续性。
 
 ---
 

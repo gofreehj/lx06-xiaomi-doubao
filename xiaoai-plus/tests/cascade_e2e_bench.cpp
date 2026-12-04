@@ -118,6 +118,12 @@ class BenchBridge final : public IBridgeAdapter {
 
   bool Play(const std::vector<uint8_t>& chunk, uint64_t g, bool notify) override {
     if (g != gen.load(std::memory_order_acquire)) return false;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!notify) ++non_notify_chunks;
+      if (segments.empty()) segments.emplace_back();
+      segments.back().push_back(chunk.size());
+    }
     if (notify) {
       std::function<void(size_t)> cb;
       {
@@ -136,7 +142,12 @@ class BenchBridge final : public IBridgeAdapter {
     return true;
   }
 
-  bool Drain(uint64_t, std::chrono::milliseconds) override { return true; }
+  bool Drain(uint64_t, std::chrono::milliseconds) override {
+    std::lock_guard<std::mutex> lock(mu);
+    ++drain_count;
+    segments.emplace_back();
+    return true;
+  }
   void SendLedMode(xiaoai_plus::device::LedMode) override {}
   void SendLedNativeTakeover() override {}
   void SendMphelperPause() override {}
@@ -145,6 +156,33 @@ class BenchBridge final : public IBridgeAdapter {
   void ArmFirstPcmCallback(std::function<void(size_t)> cb) {
     std::lock_guard<std::mutex> lock(mu);
     on_first_notify_pcm = std::move(cb);
+  }
+
+  void ResetTurnPlaybackStats() {
+    std::lock_guard<std::mutex> lock(mu);
+    non_notify_chunks = 0;
+    drain_count = 0;
+    segments.clear();
+  }
+
+  // Verifies: (1) zero notify=false chunks, (2) every non-tail chunk in every drained
+  // playback segment is exactly 4096 B (no uncoalesced small TTS fragments).
+  bool CheckPlaybackInvariants(std::string* err) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (non_notify_chunks > 0) {
+      if (err) *err = "non_notify_chunks=" + std::to_string(non_notify_chunks);
+      return false;
+    }
+    for (const auto& seg : segments) {
+      if (seg.size() <= 1) continue;
+      for (size_t i = 0; i + 1 < seg.size(); ++i) {
+        if (seg[i] != 4096) {
+          if (err) *err = "fragmented_mid_chunk=" + std::to_string(seg[i]) + "B";
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   std::function<void(const std::vector<uint8_t>&)> on_audio_up;
@@ -156,6 +194,9 @@ class BenchBridge final : public IBridgeAdapter {
 
   std::mutex mu;
   std::function<void(size_t)> on_first_notify_pcm;
+  size_t non_notify_chunks{0};
+  size_t drain_count{0};
+  std::vector<std::vector<size_t>> segments;
 };
 
 class PassThroughFrontend final : public IAudioFrontend {
@@ -449,6 +490,7 @@ int main(int argc, char** argv) {
     }
     // Wait past deterministic 60ms wake mute window
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    bridge->ResetTurnPlaybackStats();
 
     std::atomic<int64_t> cancel_req_ms{0};
     std::thread barge_thread;
@@ -500,11 +542,19 @@ int main(int argc, char** argv) {
                    bridge->last_volume_dir.load() == +1;
       out.note = out.passed ? "bypassed(volume_up)" : ("asr='" + out.trace.asr_text + "'");
     } else if (!bc.require_tool.empty()) {
-      out.passed = out.trace.ok && out.trace.tool_name == bc.require_tool && out.trace.pushed_pcm_bytes > 4800;
-      out.note = out.trace.tool_name.empty() ? "tool_not_called" : out.trace.tool_name;
+      std::string pb_err;
+      const bool pb_ok = bridge->CheckPlaybackInvariants(&pb_err);
+      out.passed = out.trace.ok && out.trace.tool_name == bc.require_tool &&
+                   out.trace.pushed_pcm_bytes > 4800 && pb_ok;
+      out.note = !pb_ok ? ("playback:" + pb_err)
+                        : (out.trace.tool_name.empty() ? "tool_not_called" : out.trace.tool_name);
     } else {
-      out.passed = out.trace.ok && out.trace.pushed_pcm_bytes > 4800;
-      out.note = out.passed ? (bc.id == "S1_ColdChat" ? "cold TLS" : "keep-alive") : out.trace.error;
+      std::string pb_err;
+      const bool pb_ok = bridge->CheckPlaybackInvariants(&pb_err);
+      out.passed = out.trace.ok && out.trace.pushed_pcm_bytes > 4800 && pb_ok;
+      out.note = !pb_ok ? ("playback:" + pb_err)
+                        : (out.passed ? (bc.id == "S1_ColdChat" ? "cold TLS" : "keep-alive")
+                                      : out.trace.error);
     }
 
     outcomes.push_back(out);
