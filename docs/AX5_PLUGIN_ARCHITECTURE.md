@@ -1,6 +1,9 @@
-# LX06 + Redmi AX5 通用插件化设备能力架构设计
+# LX06 + Redmi AX5 通用插件化设备能力与 Agent Tool Harness 架构设计
 
-> **定位**：面向 `gofreehj/lx06-xiaomi-doubao` 主力级联架构（`xiaoai_cascade_server` + `lx06_audio_bridge`）的下一代平台演进方案。将系统从“硬编码单点工具（天气/搜索）”升级为 **「LX06 硬件底座冻结 + AX5 通用能力插件平台」**：通过通用白名单 `ubus` RPC 底座一次性解放音箱全量原生硬件能力，在 AX5 端建立极简、零额外运行时开销的 `ICapabilityPlugin` 插件内核，并以 **音乐插件（`MusicPlugin`，直连 `lxserver` Subsonic + 局域网流式代理）** 作为一期标杆参考实现。
+> **定位**：面向 `gofreehj/lx06-xiaomi-doubao` 主力级联架构（`xiaoai_cascade_server` + `lx06_audio_bridge`）的平台演进与重构方案。将系统从“硬编码单点工具（`weather` / `web_search`）”升级为 **「L1 LX06 冻结硬件底座 + L2 AX5 插件宿主与 Agent Tool Harness 治理内核 + L3 能力插件生态」**：
+> - 先以 **Phase 1A 零行为回归重构**将既有 `weather` 与 `web_search` 收编至统一的 `ToolRegistry` + `ToolHarness` 治理管道，彻底清除 `OpenAiSseLlm` 中的业务硬编码；
+> - 再以 **Phase 1B** 落地通用白名单 `ubus` RPC 底座与标杆参考插件 **`MusicPlugin`**（直连云端 `lxserver` Subsonic + AX5 局域网单流代理）；
+> - 后续红外、闹钟、静默米家及 Home Assistant MCP 等能力均按同一 Harness 契约增量扩展，LX06 端终身零改动。
 
 ---
 
@@ -10,14 +13,15 @@
 
 1. **端侧一次升级、终身冻结（Hardware Abstraction Freeze）**
    * 不在 LX06 音箱端硬编码音乐、红外、闹钟等任何业务逻辑，也不在端侧引入 JSON 解析器或外部网络栈。
-   * 将 LX06 抽象为纯粹的 **“6 麦拾音前端 + 24 kHz 音频输出 + 受控白名单 `ubus` RPC 执行器”**；后续所有新能力迭代 100% 在 AX5 端完成，LX06 固件与二进制不再反复升级。
-2. **AX5 通用能力插件化（Unified Capability Plugin Architecture）**
-   * 抽离统一的 `ICapabilityPlugin` 契约与 `PluginHost` 宿主内核，收编既有 `weather`、`web_search` 工具，并统一承载一期 `music` 及后续 `ir_remote`、`alarm`、`mijia_bridge`、`home_assistant` 等能力。
-   * 统一打通 **0 ms 本地快路径拦截（`LocalIntent`）**、**LLM Function Calling（含过渡音与短路收口策略）**、**FSM 单向生命周期通知**、**配置原子写回保活** 与 **Web 控制台状态/动作扩展** 五大横切面，彻底消除 `OpenAiSseLlm` / `CascadeApp` 中的业务 `if/else` 耦合。
-   * 预留 **双模插件扩展**：核心低延迟/硬件强相关能力采用 **静态内建 C++ 插件（Builtin Plugin）**；远端生态（如 Home Assistant MCP、NAS 自动化服务）采用 **外部 HTTP / Streamable MCP 桥接插件（External Plugin）**，兼顾嵌入式极低资源占用与开放生态扩展性。
-3. **一期标杆落地：零小米云端、原生级体验的 `MusicPlugin`**
-   * 全程由“豆包豆包”接管点歌与播控，彻底根除小爱先抢话再截胡与小米云端延迟；
-   * 通过标准 Subsonic / OpenSubsonic 协议直连云端 `lxserver`（复用本地+五平台在线搜索、读穿缓存、FFmpeg MP3 转码与 `timeOffset` 定位），由 AX5 局域网单流代理向 LX06 原厂 `mediaplayer` 供流，完整保留双唤醒共存与 `ch7` 硬件回采 AEC。
+   * 将 LX06 抽象为纯粹的 **“6 麦拾音前端 + 24 kHz 音频输出 + 受控白名单 `ubus` RPC 执行器”**；后续所有新能力迭代 100% 在 AX5 端完成。
+2. **完整的嵌入式轻量 Agent Tool Harness 治理（Tool Registration & Execution Governance）**
+   * 建立集中式 **`ToolRegistry`**（命名规范、全局唯一校验、启停隔离、Schema 标准化与 Prompt Token 预算约束），取代分散在 `OpenAiSseLlm`、`CascadeApp` 中的 `if/else` 工具硬编码。
+   * 建立六段式 **`ToolHarness` 执行中间件管道**，统一强制执行 **调用预算准入 → Schema 前置强校验 → 副作用分级与状态守卫 → 过渡音/超时/故障隔离 → 输出截断与凭据脱敏 → 统一 `TurnTrace` 埋点**，确保未来接入任意有副作用硬件工具或外部 MCP 时系统可控、可观测、不崩溃。
+   * 统一横切 **0 ms 本地快路径意图拦截（`LocalIntent`）**、**FSM 单向生命周期通知**、**配置原子写回保活** 与 **Web 控制台状态/动作扩展**。
+   * 预留 **双模插件扩展**：核心低延迟/硬件强相关能力采用 **静态内建 C++ 插件（Builtin Plugin）**；远端生态（Home Assistant MCP、NAS 自动化服务）采用 **外部 HTTP / Streamable MCP 桥接插件（External Plugin）**。
+3. **存量工具先行收编 + 标杆 `MusicPlugin` 落地**
+   * **Phase 1A** 先拿现网已跑通的 `get_weather` 和 `web_search` 验证整套 Harness 内核，保证既有配置与 E2E 基准测试 100% 零回归；
+   * **Phase 1B** 落地一期标杆插件 `MusicPlugin`，绕过小米云端 MIoT 与小爱抢话，实现本地+五平台全网搜歌、歌单/相似歌自动连播与墙钟 `timeOffset` 原位续播。
 
 ### 1.2 硬性资源与架构红线（继承现有基线）
 
@@ -42,10 +46,10 @@
 ┌────────────────────────────────────────────────────────────────────────────┐
 │                   L3 · 业务能力插件生态 (Capability Plugins)                │
 ├──────────────────────────────┬─────────────────────────────────────────────┤
-│ 静态内建 C++ 插件 (零运行时开销) │ 外部桥接插件 (二期扩展, HTTP / MCP)         │
-│ · [一期标杆] MusicPlugin      │ · ExternalMcpPlugin (Home Assistant 等)     │
-│ · [收编重构] WeatherPlugin    │ · CustomWebhookPlugin (NAS / 自动化脚本)    │
-│ · [收编重构] WebSearchPlugin  │                                             │
+│ 静态内建 C++ 插件 (零运行时开销) │ 外部桥接插件 (三期扩展, HTTP / MCP)         │
+│ · [Phase 1A收编] WeatherPlugin│ · ExternalMcpPlugin (Home Assistant 等)     │
+│ · [Phase 1A收编] WebSearchPlg │ · CustomWebhookPlugin (NAS / 自动化脚本)    │
+│ · [Phase 1B标杆] MusicPlugin  │                                             │
 │ · [二期] IrRemotePlugin (红外) │                                             │
 │ · [二期] AlarmPlugin (原厂闹钟)│                                             │
 │ · [二期] MijiaSilentPlugin    │                                             │
@@ -53,14 +57,18 @@
                                                       │ 统一契约 ICapabilityPlugin
                                                       ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│                 L2 · Redmi AX5 插件宿主内核 (xiaoai_cascade_server)          │
+│       L2 · Redmi AX5 插件宿主与 Agent Tool Harness 内核 (xiaoai_cascade)    │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ · PluginHost / PluginRegistry (生命周期管理、配置装载、状态聚合、事件广播)     │
-│ · LocalIntentRouter  ──► 按优先级询问活跃插件 MatchLocalIntent (0ms 免 LLM)  │
-│ · OpenAiSseLlm       ──► 动态聚合 GetToolSpecs / 路由 ExecuteTool + 策略收口 │
-│ · CascadeApp (4态FSM)──► 保持纯净状态机, 仅单向发 OnVoiceStart/End/Yield 等  │
-│ · AdminHttpServer    ──► 统一透传插件配置(脱敏原子写回) / 状态快照 / 控制动作 │
-│ · 基础设施服务: HttpsStreamClient(全局SSL_CTX) / MusicStreamProxy(:8089)     │
+│ · PluginHost + ToolRegistry                                                │
+│     统一注册/唯一性检查/启停隔离/Prompt预算约束/生命周期事件广播               │
+│ · ToolHarness 六段式执行中间件管道:                                          │
+│     [1]预算准入 -> [2]Schema强校验 -> [3]副作用守卫 ->                        │
+│     [4]过渡音/超时/故障隔离 -> [5]4KB截断脱敏 -> [6]TurnTrace统一埋点         │
+│ · LocalIntentRouter ──► 系统级快路径 + 插件 TryHandleLocalIntent (0ms免LLM) │
+│ · OpenAiSseLlm      ──► 零业务if/else, 纯驱动 ToolRegistry & ToolHarness    │
+│ · CascadeApp(4态FSM)──► 唯一状态真源, 原子 CommitDeferredAction + 单向通知   │
+│ · AdminHttpServer   ──► 统一透传插件配置(脱敏原子写回) / 状态快照 / 控制动作  │
+│ · 基础设施服务: HttpsStreamClient(全局SSL_CTX) / MusicStreamProxy(:8089)    │
 └─────────────────────────────────────────────────────┬──────────────────────┘
                                                       │ LAN TCP 0xA55A (~4ms)
                                                       │ + LAN HTTP Proxy (:8089)
@@ -77,7 +85,7 @@
 
 ### 线程模型与物理隔离约束
 
-在 `xiaoai_cascade_server` 既有 4 条固定核心线程（`BridgeReadLoop`、`BridgeWriteLoop`、`AudioFrontThread`、`FsmActorThread` + `TurnPipelineThread`）之外，各插件仅在 `enabled == true` 时按需持有极简受控线程：
+在 `xiaoai_cascade_server` 既有固定核心线程（`BridgeReadLoop`、`BridgeWriteLoop`、`AudioFrontThread`、`FsmActorThread`、`TurnPipelineThread`）之外，各插件仅在 `enabled == true` 时按需持有极简受控线程：
 
 1. **LX06 `UbusWorkerThread`（1 条常驻轻量线程）**：专门消费 `kUbusCallReq(0x26)`，单次本地 `ubus` 仅 `5~15 ms`，与可能合法阻塞 8～30 秒的 `ControlLoop`（`kAudioDrain` / `kSayRepeat`）物理隔离，消除控制队列互相饥饿。
 2. **AX5 `MusicStreamProxy`（仅 `MusicPlugin` 启用时：1 条监听 + 至多 1 条活跃透传线程）**：与单线程 `AdminHttpServer` 物理隔离，单曲目级抢占，固定 16 KB 缓冲零落盘。
@@ -113,11 +121,11 @@
 
 | 演进阶段 | `ubus` 对象 | 核心方法（LX06 `1.94.13` 已核验） | 对应 AX5 插件能力 |
 | :--- | :--- | :--- | :--- |
-| **一期（标杆）** | `mediaplayer` | `player_play_url` / `player_play_operation` / `player_get_play_status` / `player_set_volume` / `player_set_shutdown_timer` | `MusicPlugin`：全网点歌、歌单/相似歌连播、原位续播、精确百分比设音量（0~100）、睡前定时停播 |
-| **二期扩展** | `ir_agent` | `learn` / `learn_stop` / `read` / `play` / `play_batch` | `IrRemotePlugin`：LX06 Pro 万能红外遥控（纯本地语音控传统空调/电视/风扇，断外网可用） |
-| **二期扩展** | `alarm` | `alarm_create` / `alarm_query` / `alarm_delete` / `micmute` / `chime_hourly_set` | `AlarmPlugin`：原厂守护级持久化闹钟、倒计时提醒、定时闭麦、整点报时 |
-| **二期扩展** | `mibrain` | `ai_service {"nlp_text":"...","nlp_execute":1,"tts_play":0}` | `MijiaSilentPlugin`：静默借道原厂小爱控全屋米家设备（小爱后台执行不插嘴，由豆包回复） |
-| **三期扩展** | `mibt` / `linein` / `nightmode` / `sound_effect` / `qplayer` | 蓝牙连接与唤醒、AUX 切换、夜间勿扰、EQ 音效、不中断音乐的 `.opus` 提示音 | `DeviceHardwarePlugin`：完整音箱硬件管控 |
+| **Phase 1B（标杆）** | `mediaplayer` | `player_play_url` / `player_play_operation` / `player_get_play_status` / `player_set_volume` / `player_set_shutdown_timer` | `MusicPlugin`：全网点歌、歌单/相似歌连播、原位续播、精确百分比设音量（0~100）、睡前定时停播 |
+| **Phase 3 扩展** | `ir_agent` | `learn` / `learn_stop` / `read` / `play` / `play_batch` | `IrRemotePlugin`：LX06 Pro 万能红外遥控（纯本地语音控传统空调/电视/风扇，断外网可用） |
+| **Phase 3 扩展** | `alarm` | `alarm_create` / `alarm_query` / `alarm_delete` / `micmute` / `chime_hourly_set` | `AlarmPlugin`：原厂守护级持久化闹钟、倒计时提醒、定时闭麦、整点报时 |
+| **Phase 3 扩展** | `mibrain` | `ai_service {"nlp_text":"...","nlp_execute":1,"tts_play":0}` | `MijiaSilentPlugin`：静默借道原厂小爱控全屋米家设备（小爱后台执行不插嘴，由豆包回复） |
+| **Phase 3 扩展** | `mibt` / `linein` / `nightmode` / `sound_effect` / `qplayer` | 蓝牙连接与唤醒、AUX 切换、夜间勿扰、EQ 音效、不中断音乐的 `.opus` 提示音 | `DeviceHardwarePlugin`：完整音箱硬件管控 |
 
 ### 3.4 AX5 端 `Ax5BridgeServer` RPC 接口规范
 
@@ -126,59 +134,85 @@
 
 ---
 
-## 4. L2 AX5 插件宿主内核设计（`xiaoai-plus/src/cascade/plugin_*.{hpp,cpp}`）
+## 4. L2 AX5 插件宿主与 Agent Tool Harness 治理内核
 
-### 4.1 统一插件抽象契约 `ICapabilityPlugin`
+本章将原本零散的“工具调用”升级为完整的嵌入式 **Agent Tool Harness**（`plugin_iface.hpp`、`tool_harness.{hpp,cpp}`、`plugin_host.{hpp,cpp}`），确保所有内建插件与未来外部 MCP 工具在**注册、校验、执行、收口、观测**五个环节受到同等硬约束。
 
-所有能力模块（含收编的 `WeatherPlugin`、`WebSearchPlugin` 与新建的 `MusicPlugin`）统一实现极简接口，无虚继承、无动态反射：
+### 4.1 统一插件与工具契约（`xiaoai-plus/src/cascade/plugin_iface.hpp`）
 
 ```cpp
 namespace xiaoai_plus::cascade {
 
-// 工具执行后的语音流水线收口策略
-enum class ToolReplyPolicy {
-  kNormalTts,          // 正常进入 Round 1 LLM 生成并 TTS 播报（如天气、搜索、查歌失败）
-  kShortCircuitToIdle, // 跳过 Round 1 LLM 与 TTS，记入精简历史后交由 FSM 原子提交并退回 IDLE
+// 工具副作用等级（由 ToolHarness 执行不同的守卫与审计策略）
+enum class ToolSideEffect {
+  kReadOnly,          // 纯只读查询（天气、联网搜索、查播放状态）：无设备状态副作用
+  kDeviceStateChange, // 变更音箱/外设状态（点歌、切歌、调音量、发红外、设闹钟）：须受取消与 NativeBlocked 守卫
+  kPrivileged,        // 高敏/破坏性操作预留：默认拒绝，需显式配置放行
 };
 
+// 工具执行后的语音流水线收口策略
+enum class ToolReplyPolicy {
+  kNormalTts,          // 正常进入 Round 1 LLM 生成并 TTS 播报
+  kShortCircuitToIdle, // 跳过 Round 1 LLM 与 TTS，写入精简历史后由 FSM 原子提交并退回 IDLE
+};
+
+// 声明式工具规格（Harness 校验、路由、预算与过渡音的唯一真源）
 struct PluginToolSpec {
-  std::string name;               // OpenAI function name（全局唯一）
-  std::string description;        // 简洁中文描述，控制 Prompt Token
-  nlohmann::json parameters;      // JSON Schema
+  std::string name;               // 强约束 ^[a-z][a-z0-9_]{1,47}$，全局唯一
+  std::string description;        // 简洁中文描述（单工具上限 240 字节，控 TTFT）
+  nlohmann::json parameters;      // 标准 JSON Schema (type=object, properties, required, enum, minimum/maximum, maxLength)
+  ToolSideEffect side_effect{ToolSideEffect::kReadOnly};
   bool play_wait_cue{false};      // 触发时是否立即 0ms 播报内存预热“稍等”过渡音
+  bool requires_deferred_commit{false}; // true 时 ExecuteTool 仅做 Prepare，必须由 FsmActorThread 原子 Commit
+  int timeout_ms{6000};           // 单工具超时（Harness 钳位在 [500, 12000] ms）
+  size_t max_output_bytes{4096};  // 返回值字节预算上限（Harness 强制截断）
 };
 
 struct PluginToolResult {
   bool ok{false};
-  std::string tool_output_json;   // 喂回 Round 1 LLM 的工具结果 JSON
+  std::string error_code;         // 标准错误码："" / "invalid_args" / "timeout" / "cancelled" / "not_found" / "upstream_error" / "blocked"
+  std::string tool_output_json;   // 喂回 Round 1 LLM 的结构化 JSON
   ToolReplyPolicy reply_policy{ToolReplyPolicy::kNormalTts};
-  std::string history_summary;    // ShortCircuit 模式下写入多轮上下文的精简摘要（如“已开始播放《稻香》”）
-  bool has_deferred_commit{false};// 是否需要由 FsmActorThread 在校验状态后原子触发 CommitDeferredAction()
+  std::string history_summary;    // ShortCircuit 模式下写入多轮上下文的精简摘要
+  bool has_deferred_commit{false};// 本次调用是否产生了待 FSM 原子提交的挂起动作
+};
+
+// Harness 自动产出的单次工具执行观测记录（直接写入 TurnTrace）
+struct ToolExecutionRecord {
+  std::string tool_name;
+  std::string plugin_name;
+  ToolSideEffect side_effect{ToolSideEffect::kReadOnly};
+  bool validation_ok{true};
+  bool ok{false};
+  bool truncated{false};
+  int latency_ms{0};
+  size_t output_bytes{0};
+  std::string error_code;
 };
 
 struct LocalIntentHit {
   bool handled{false};
-  bool exit_to_idle{false};       // true -> PostEvent(kTurnToIdle); false -> 保持 LISTENING
-  bool play_exit_cue{false};      // 是否播短退出音
-  std::string intent_label;       // 写入 TurnTrace::local_intent 供观测
+  bool exit_to_idle{false};
+  bool play_exit_cue{false};
+  std::string intent_label;
 };
 
 enum class VoiceLifecycleEvent {
-  kVoiceStart,        // 唤醒进入 LISTENING
-  kVoiceEnd,          // 对话结束退回 IDLE（携带 end_reason 与 turn_in_wake）
-  kNativeYield,       // 喊“小爱同学”让位进入 YIELDED
-  kStopKey,           // 音箱顶部实体停播键
-  kClientDisconnect,  // LX06 桥接断链
+  kVoiceStart,
+  kVoiceEnd,
+  kNativeYield,
+  kStopKey,
+  kClientDisconnect,
 };
 
 struct VoiceEndMeta {
-  std::string reason;      // 如 "idle_timeout" / "turn_to_idle" / "kws_exit" / "local_exit"
-  uint32_t turn_in_wake{0};// 本次唤醒周期内已完成的真实问答轮数（复用 CascadeApp::turn_in_wake_）
+  std::string reason;
+  uint32_t turn_in_wake{0}; // 复用 CascadeApp::turn_in_wake_ 区分正常对话超时与误唤醒超时
 };
 
 struct PluginHostContext {
-  std::shared_ptr<IBridgeAdapter> bridge;     // 提供 SendUbusCallAsync / CallUbusSync / SendMphelperPause
-  std::shared_ptr<HttpsStreamClient> http;    // 全局唯一 SSL_CTX + Keep-Alive 客户端
+  std::shared_ptr<IBridgeAdapter> bridge;
+  std::shared_ptr<HttpsStreamClient> http;
   const CascadeConfig* config{nullptr};
 };
 
@@ -193,24 +227,25 @@ class ICapabilityPlugin {
   virtual bool Start() { return true; }
   virtual void Stop() {}
 
-  // 1. 0ms 本地快路径拦截（由 TurnPipelineThread 在 ASR 终稿后按注册优先级顺序询问）
+  // 1. 0ms 本地快路径拦截
   virtual LocalIntentHit TryHandleLocalIntent(const std::string& normalized_text,
                                               const std::string& raw_text) {
     (void)normalized_text; (void)raw_text;
     return {};
   }
 
-  // 2. LLM 工具声明与执行（仅 Enabled() == true 时注册）
+  // 2. LLM 工具声明与执行（入参 args 已通过 ToolHarness Schema 强校验）
   virtual std::vector<PluginToolSpec> ToolSpecs() const { return {}; }
-  virtual std::string SystemPromptHint() const { return {}; } // 简短触发约束，严禁常驻塞入大列表
+  virtual std::string SystemPromptHint() const { return {}; }
   virtual PluginToolResult ExecuteTool(const std::string& tool_name,
-                                       const nlohmann::json& args,
+                                       const nlohmann::json& validated_args,
+                                       int effective_timeout_ms,
                                        TurnCancelToken* cancel) {
-    (void)tool_name; (void)args; (void)cancel;
+    (void)tool_name; (void)validated_args; (void)effective_timeout_ms; (void)cancel;
     return {};
   }
 
-  // 3. 延迟动作原子提交/放弃（由 FsmActorThread 在校验 turn_id 与 !NativeBlocked() 后调用，必须非阻塞）
+  // 3. 两阶段提交（仅由 FsmActorThread 在校验 turn_id 与 !NativeBlocked() 后调用，必须非阻塞）
   virtual void CommitDeferredAction(uint64_t turn_id) { (void)turn_id; }
   virtual void DiscardDeferredAction() {}
 
@@ -219,7 +254,7 @@ class ICapabilityPlugin {
     (void)ev; (void)meta;
   }
 
-  // 5. Web 控制台扩展点（状态快照与手动动作）
+  // 5. Web 控制台扩展点
   virtual nlohmann::json StatusSnapshot() const { return nullptr; }
   virtual std::optional<nlohmann::json> HandleAdminAction(const std::string& action,
                                                           const nlohmann::json& payload) {
@@ -231,30 +266,90 @@ class ICapabilityPlugin {
 }  // namespace xiaoai_plus::cascade
 ```
 
-### 4.2 `PluginHost` 宿主编排机制（彻底解耦 `CascadeApp` 与 `OpenAiSseLlm`）
+### 4.2 `ToolRegistry` 注册表硬约束
 
-1. **意图路由分层**：
-   * `TurnPipelineThread` 收到 `AsrFinal` 后，先过系统级 `LocalIntent`（噪词过滤、基础音量增减、明确对话退出词），再按优先级轮询 `PluginHost::TryHandleLocalIntent(...)`。
-   * 命中即 0 ms 执行并按 `LocalIntentHit` 决定回 `LISTENING` 或 `kTurnToIdle`，零 LLM/TTS 费用。
-2. **动态 Tool 聚合与策略收口**：
-   * `OpenAiSseLlm` 不再直接持有 `WeatherClient` / `WebSearchClient` / `MusicManager`，改为仅持有 `std::shared_ptr<PluginHost>`。
-   * 构造请求体时遍历已启用插件的 `ToolSpecs()` 与 `SystemPromptHint()`；
-   * 执行 `tool_calls` 时，自动根据 `PluginToolSpec::play_wait_cue` 触发 `on_tool_start`（0 ms 播报内存预热“稍等”音）；
-   * 若工具返回 `ToolReplyPolicy::kShortCircuitToIdle`：立即跳过 Round 1 LLM 请求，将 `history_summary` 写入多轮上下文，并把 `LlmResult::{skip_tts=true, exit_to_idle=true, deferred_plugin_name=...}` 返回给 `ExecuteTurnJob`。
-3. **防撞车原子收口（解决跨线程起播与 TTS/小爱让位竞态）**：
-   * `ExecuteTurnJob` 收到 `llm_res.exit_to_idle == true` 时：
-     1. 取消并安全 `join` 预连的 `tts_connect_thread`（防止悬空引用）；
-     2. 若本轮触发过过渡音（检查 **`tool_cue_played.load()`**），先执行 **`join_tool_drain()`** 排空 0.5 秒提示音；
+在服务启动装配阶段，`PluginHost::RegisterPlugin(std::shared_ptr<ICapabilityPlugin>)` 将所有已启用插件的 `ToolSpecs()` 编译为只读的 `ToolRegistry` 索引表，并强制执行 5 条注册期不变式：
+
+1. **命名规范校验**：工具名必须匹配 `^[a-z][a-z0-9_]{1,47}$`，不合规则启动校验直接拒绝（Fail-Fast），防止不同 LLM 服务商因非法 function name 报 HTTP 400。
+2. **全局唯一防覆盖**：任意两个插件注册同名工具立即报错拒绝启动，杜绝隐式覆盖导致工具劫持。
+3. **Schema 合法性预检**：启动时校验 `parameters` 必为 `{"type":"object","properties":{...}}` 且所有 `required` 键均存在于 `properties` 中，并将 `timeout_ms` 钳位至 `[500, 12000]`、`max_output_bytes` 钳位至 `[256, 8192]`。
+4. **Prompt Token 预算护栏**：单条 `SystemPromptHint()` 限制不超过 `180` 字节，所有活跃插件拼接后的总工具提示词不超过 `800` 字节、总导出工具数上限 `12` 个（语音级联场景防止工具过多拖慢首字 TTFT 并引发模型选型错乱）。
+5. **只读快照导出**：注册完成后 `ToolRegistry` 转为不可变快照，并发读取无需加锁；`OpenAiSseLlm::BuildRequestBody()` 直接调用 `plugin_host_->BuildOpenAiToolsJson()` 与 `plugin_host_->BuildSystemPromptHints()`，**彻底零业务分支**。
+
+### 4.3 `ToolHarness` 六段式执行中间件管道
+
+每一次 LLM 发起 `tool_calls` 都必须经过 `ToolHarness::InvokeTurnTools(...)`，按固定 6 段管道受控执行：
+
+```text
+LLM tool_calls[]
+  │
+  ▼ [Stage 1] Admission & Budget Gate (单轮上限 <= 2 次 / 去重 / 禁用拦截 / 权限检查)
+  │
+  ▼ [Stage 2] Pre-Execution Schema Validator (JSON解析 + required + 类型 + enum + 长度/范围硬校验)
+  │           └─ 失败 -> 直接返回 {"ok":false,"error_code":"invalid_args",...} (不进入插件)
+  ▼ [Stage 3] Side-Effect & State Guard (检查 TurnCancelToken / kDeviceStateChange 检查 !NativeBlocked)
+  │           └─ kPrivileged 未授权或已被打断 -> 直接拦截返回 error_code="blocked"/"cancelled"
+  ▼ [Stage 4] Wait-Cue, Timeout & Fault Isolation
+  │           · spec.play_wait_cue == true -> 触发 on_tool_start 0ms 播“稍等”
+  │           · try/catch 隔离插件异常, 透传钳位后的 effective_timeout_ms 与 TurnCancelToken
+  ▼ [Stage 5] Output Budget & Secret Redaction
+  │           · 统一脱敏 (屏蔽 api_key / password / Bearer / Subsonic t=&s=)
+  │           · 超过 spec.max_output_bytes (默认4KB) 按 UTF-8 安全截断并包装合法 JSON
+  ▼ [Stage 6] Unified Telemetry & Reply Policy Resolution
+              · 自动写入 ToolExecutionRecord 至 TurnTrace 与结构化日志
+              · 聚合 ToolReplyPolicy (出现 kShortCircuitToIdle 则标记跳过 Round 1 LLM/TTS)
+```
+
+各阶段硬规则明细：
+
+| 阶段 | 核心约束规则 | 解决的真实隐患 |
+| :--- | :--- | :--- |
+| **1. 预算准入** | 单轮 `max_tool_calls_per_turn = 2`（超额直接截断并返回 `budget_exceeded`）；最大工具轮次 `max_tool_rounds = 1`；同轮内 `(name, canonical_args)` 重复调用直接去重复用结果；未知/未启用工具直接回 `unknown_tool` | 防止弱模型幻觉一次吐出十几个并发调用或死循环调用，拖死 AX5 路由器并狂烧 API 费用 |
+| **2. Schema 强校验** | 统一解析 `arguments` 字符串为 JSON Object，逐项校验：① `required` 必传且非空；② 字段类型匹配 `string / integer / number / boolean`；③ 若声明 `enum` 则必须严格命中；④ 字符串默认上限 `256` 字节（或按 `maxLength`），整数遵循 `minimum / maximum` | 消除每个插件重复写脆弱 `try/catch` 参数解析；非法参数绝不进入业务代码，直接反馈给模型自纠或口语兜底 |
+| **3. 副作用守卫** | `kReadOnly` 仅检取消；`kDeviceStateChange` 额外检 `!bridge->NativeBlocked()`；若 `spec.requires_deferred_commit == true`，强制要求插件仅在 `ExecuteTool` 完成资源准备（Prepare），不得直接修改硬件播放状态，统一交由 `FsmActorThread` 原子提交 | 彻底杜绝“后台搜歌期间用户喊了‘小爱同学’，2 秒后后台线程仍把歌强行推到音箱盖过小爱”的竞态 |
+| **4. 过渡音与隔离** | `play_wait_cue` 由 `ToolSpec` 声明驱动，不再在 `llm_openai_sse.cpp` 里硬编码工具名白名单；插件抛出的任意 `std::exception` 全部在 Harness 层兜底转为 `{ok:false, error_code:"plugin_exception"}` | 单个插件或未来外部 MCP 异常绝不会导致 `xiaoai_cascade_server` 进程崩溃 |
+| **5. 截断与脱敏** | 输出超过 `max_output_bytes` 时按 UTF-8 字符边界截断（不劈断中文多字节字符）并包装为合法 JSON `{"ok":true,"truncated":true,"content":"..."}`；同时对 `Bearer `、`api_key`、`password`、`t=`/`s=` 等敏感子串做正则/子串脱敏 | 防止外部检索/MCP 返回几十 KB 脏数据撑爆 6 轮上下文与 AX5 RAM，并杜绝凭据泄露给云端 LLM |
+| **6. 统一埋点** | `ToolHarness` 自动计时并填充 `std::vector<ToolExecutionRecord>` 汇入 `TurnTrace`，同时保持旧字段 `trace.tool_name` / `trace.tool_ms` 向后兼容现有 Admin UI 与 E2E Bench 断言 | 所有新增插件天然获得管理台与 E2E 延迟观测能力，零重复埋点代码 |
+
+### 4.4 防撞车原子收口与双模扩展预留
+
+1. **原子收口流程（`ExecuteTurnJob` → `FsmActorThread`）**：
+   * 当 `ToolHarness` 返回 `reply_policy == ToolReplyPolicy::kShortCircuitToIdle`：
+     1. `OpenAiSseLlm` 跳过 Round 1 LLM 请求，将 `history_summary` 写入多轮对话历史，向 `ExecuteTurnJob` 返回 `LlmResult{skip_tts=true, exit_to_idle=true, deferred_plugin_name=...}`；
+     2. `ExecuteTurnJob` 先取消并 `ensure_tts_ready()` 安全 `join` 预连的 `tts_connect_thread`（防止悬空引用）；若本轮播过“稍等”过渡音（检查 **`tool_cue_played.load()`**），先执行 **`join_tool_drain()`** 排空 0.5 秒提示音；
      3. 投递 `FsmEvent{EventType::kTurnToIdle, job.turn_id, deferred_plugin_name}` 给 **`FsmActorThread` 单一状态真源**；
-   * `FsmActorThread` 消费该事件时，校验 `ev.turn_id == cur_turn && !bridge_->NativeBlocked()` 通过后，先熄灯切 `IDLE`，再调用 `PluginHost::CommitDeferredAction(ev.plugin_name, ev.turn_id)`；若期间触发了 `kNativeWake` / `kStopKey` / 新 `kKwsWake`，`FsmActorThread` 直接调用 `PluginHost::DiscardDeferredAction()`，彻底杜绝跨线程起播穿透“小爱同学”让位。
-4. **双模扩展预留（External HTTP / Streamable MCP Bridge）**：
-   * 后续只需新增一个通用 `ExternalMcpPlugin : public ICapabilityPlugin`（约 200 行 C++，复用 `HttpsStreamClient`），启动时向配置的外部 MCP/HTTP Server 拉取 `tools/list` 暴露为 `PluginToolSpec`，执行时转发 `tools/call`，即可在零修改核心代码的前提下接入 Home Assistant MCP 或任意云端/NAS 服务。
+     4. `FsmActorThread` 校验 `ev.turn_id == cur_turn && !bridge_->NativeBlocked()` 通过后，熄灯切 `IDLE` 并调用 `plugin_host_->CommitDeferredAction(ev.plugin_name, ev.turn_id)`；若期间触发 `kNativeWake` / `kStopKey` / 新 `kKwsWake`，直接调用 `plugin_host_->DiscardDeferredAction()`。
+2. **双模扩展预留（`ExternalMcpPlugin`）**：
+   * 三期仅需新增一个通用 `ExternalMcpPlugin : public ICapabilityPlugin`（约 200 行 C++，复用 `HttpsStreamClient`），启动时向配置的远端 Streamable HTTP MCP Server（如 Home Assistant MCP）拉取 `tools/list` 映射为 `PluginToolSpec`（强制受 `ToolRegistry` 名称校验、`max_output_bytes=4096` 截断、单轮预算与 `kDeviceStateChange` 守卫约束），执行时转发 `tools/call`，即可在零改动核心代码的前提下接入外部生态。
+
+### 4.5 存量工具重构方案：`weather` 与 `web_search` 收编迁移（Phase 1A）
+
+当前代码库中，`get_weather` 与 `web_search` 直接硬编码在 `llm_openai_sse.{hpp,cpp}` 与 `cascade_main.cpp` 中，存在 5 处耦合点。**Phase 1A 必须在不引入任何音乐代码的前提下，先完成这两大存量工具的 Harness 化重构并跑通全量零回归验证**：
+
+| 耦合位置（重构前现状） | 重构后目标形态（Phase 1A） |
+| :--- | :--- |
+| `OpenAiSseLlm` 构造函数硬编码注入 `WebSearchClient` 与 `WeatherClient` | 改为仅注入单一 `std::shared_ptr<PluginHost>`；`OpenAiSseLlm` 不再 `#include` 任何具体业务工具头文件 |
+| `BuildRequestBody()` 内用 `if (wt_on)` / `if (ws_on)` 手写 System Prompt 与 JSON Schema | 统一替换为 `plugin_host_->BuildSystemPromptHints()` 与 `plugin_host_->BuildOpenAiToolsJson()` |
+| `StreamChat()` 内 `if (tc.name == "get_weather") ... else if (tc.name == "web_search") ...` 手动 `try/catch` 解析参数与计时 | 统一替换为单行 `plugin_host_->Harness().InvokeToolCall(tc, cancel, on_tool_start, &records)` |
+| `on_tool_start` 白名单硬编码 `tc.name == "get_weather" \|\| tc.name == "web_search"` | 由 `WeatherPlugin` / `WebSearchPlugin` 在各自 `PluginToolSpec` 中声明 `play_wait_cue = true`，由 Harness 自动驱动 |
+| `cascade_main.cpp` 分别构造并散落传递 `weather_client` / `web_search_client` | 统一实例化 `PluginHost`，按顺序注册 `WeatherPlugin`、`WebSearchPlugin`（及 Phase 1B 的 `MusicPlugin`），统一调用 `InitAll()` / `StartAll()` / `StopAll()` |
+
+**重构后的存量插件声明契约（保持外部行为 100% 等价）**：
+* **`WeatherPlugin`**（薄包装既有 `WeatherClient`，底层和风天气 Gzip/HTTP 逻辑零改动）：
+  * `name = "get_weather"`, `side_effect = kReadOnly`, `play_wait_cue = true`, `timeout_ms = cfg.weather.timeout_ms`, `max_output_bytes = 2048`；
+  * `parameters`：`location`（`type: string`, `maxLength: 64`, 非必填）；
+  * `SystemPromptHint`：`"当用户询问天气或气温预报时，必须优先调用get_weather工具查询后再简短口语回答。"`。
+* **`WebSearchPlugin`**（薄包装既有 `WebSearchClient`，底层百度千帆/Tavily 逻辑零改动）：
+  * `name = "web_search"`, `side_effect = kReadOnly`, `play_wait_cue = true`, `timeout_ms = cfg.web_search.timeout_ms`, `max_output_bytes = 4096`；
+  * `parameters`：`query`（`type: string`, `required`, `maxLength: 128`）、`topic`（`enum: ["general","news"]`）、`time_range`（`enum: ["day","week","month","year"]`）；
+  * `SystemPromptHint`：`"当用户询问实时限行、新闻或最新资料时，必须调用web_search工具查询后再简短口语回答。"`。
+* **零破坏兼容承诺**：`cascade.ini` 中现有 `[weather]` 与 `[web_search]` 配置项名称、格式及 `AdminHttpServer` 读写接口 100% 保持原样；重构完成后执行 `cascade_offline_tests` 与 `bash scripts/run_cascade_e2e.sh`，验证天气、限行搜索、0 ms “稍等”音与分段耗时基线零退化。
 
 ---
 
-## 5. L3 一期标杆参考插件：`MusicPlugin` 详细设计
+## 5. L3 一期标杆参考插件：`MusicPlugin` 详细设计（Phase 1B）
 
-`MusicPlugin` 完整承载点歌、队列、代理推流与续播能力，内部由 3 个紧耦合子组件构成（外部仅通过 `ICapabilityPlugin` 与宿主交互）。
+`MusicPlugin` 作为首个接入 `ToolHarness` 的有副作用硬件能力插件，内部由 3 个紧耦合子组件构成，对外严格通过 `ICapabilityPlugin` 与宿主交互。
 
 ### 5.1 `SubsonicClient`（`xiaoai-plus/src/cascade/subsonic_client.{hpp,cpp}`）
 
@@ -287,37 +382,41 @@ class ICapabilityPlugin {
    * 切换新曲目（新 `stream_token`）或停播时，对旧流的 `TurnCancelToken` 调用 `Cancel()` **并同步 `::shutdown(lx06_fd, SHUT_RDWR)`**，毫秒级释放阻塞中的下游写与上游 `lxserver` 转码槽；
    * 当代理向 LX06 **成功写出首块有效 MP3 音频字节**时，触发 `on_first_audio_sent(token)` 回调，供 `MusicManager` 记录精确墙钟零点 `first_audio_sent_at`，彻底剔除云端搜源与转码冷启动延迟（2~4 s）导致的续播偏移。
 
-### 5.3 `MusicManager` 状态机、本地意图与续播熔断
+### 5.3 `MusicPlugin` 工具规格、本地意图与续播熔断
 
-1. **本地 0 ms 快捷意图（`TryHandleLocalIntent`）**：
-   * 仅在 `MusicManager::IsActive()`（`kPlaying` / `kSuspendedByVoice` / `kPaused`）且短句（`<= 24 B`）时触发：
+1. **在 `ToolRegistry` 注册的 2 个受约束工具**：
+
+| 工具名 | `side_effect` | `play_wait_cue` | `requires_deferred_commit` | `timeout_ms` | Schema 强校验规则 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `music_play` | `kDeviceStateChange` | `true` | `true`（Prepare 锁曲目，FSM 原子起播） | `8000` | `mode`: `enum["song","playlist","artist","random"]`（必填）；`query`: `string, maxLength=80`（`mode!="random"` 时必填） |
+| `music_control` | `kDeviceStateChange`（`status` 为只读查询） | `false` | `false`（`next/prev/resume` 走 `kShortCircuitToIdle`） | `3000` | `action`: `enum["pause","resume","next","prev","stop","status","set_volume","sleep_timer"]`（必填）；`value`: `integer, minimum=0, maximum=180`（可选） |
+
+2. **本地 0 ms 快捷意图（`TryHandleLocalIntent`）**：
+   * 仅在 `MusicPlugin::IsActive()`（`kPlaying` / `kSuspendedByVoice` / `kPaused`）且短句（`<= 24 B`）时触发：
      * `下一首 / 切歌 / 换一首 / 跳过这首` → `Next()` → `kTurnToIdle`
      * `上一首 / 上一曲 / 回到上一首` → `Previous()` → `kTurnToIdle`
      * `暂停播放 / 暂停音乐 / 先暂停` → `Pause()`（记墙钟 `elapsed_sec` + 异步 `mphelper pause`）→ `kTurnToIdle`
      * `继续播放 / 恢复播放 / 继续放歌 / 接着放` → `Resume()`（**统一走 `timeOffset` 重拉流**，不调用已证伪的 `mphelper play`）→ `kTurnToIdle`
      * `停止播放 / 别放了 / 关掉音乐 / 不听了` → `Stop()` + 短退出音 → `kTurnToIdle`
    * 单独说“再见 / 拜拜 / 退下 / 没事了”仍交由系统级 `kExit` 处理（只退对话不清空音乐队列）。
-2. **LLM 工具定义（仅注册 2 个精简 Tool）**：
-   * `music_play`（`play_wait_cue = true`）：参数 `{ mode: "song|playlist|artist|random", query: string }`；成功命中后将待播曲目存入 `pending_play_` 并返回 `ToolReplyPolicy::kShortCircuitToIdle` + `has_deferred_commit = true`，交由 `FsmActorThread` 原子触发 `CommitDeferredAction`。
-   * `music_control`（`play_wait_cue = false`）：参数 `{ action: "pause|resume|next|prev|stop|status|set_volume|sleep_timer", value?: int }`；其中 `status` 走 `kNormalTts` 由豆包口语回答当前歌名，其余播控/精确音量/睡前定时关播通过 `SendUbusCallAsync("mediaplayer", ...)` 执行。
 3. **单向语音事件与保守续播原则（修复 `idle_timeout` 闭环）**：
 
-| 宿主事件 | `MusicManager` 内部动作 |
+| 宿主事件 | `MusicPlugin` 内部动作 |
 | :--- | :--- |
-| `OnVoiceStart` | `CascadeApp` 唤醒瞬间已发 `SendMphelperPause()`；若当前处于 `kPlaying`，切至 `kSuspendedByVoice`，按 `elapsed_sec = base_offset_sec + (now - first_audio_sent_at)` 锁存进度，并置位 `resume_after_session = true` |
+| `kVoiceStart` | `CascadeApp` 唤醒瞬间已发 `SendMphelperPause()`；若当前处于 `kPlaying`，切至 `kSuspendedByVoice`，按 `elapsed_sec = base_offset_sec + (now - first_audio_sent_at)` 锁存进度，并置位 `resume_after_session = true` |
 | 本轮触发任意音乐本地意图或工具 | 立即置位 `resume_after_session = false` |
-| `OnVoiceEnd(reason, turn_in_wake)` | **精确保守恢复**：<br>• 若 `reason == "idle_timeout" && turn_in_wake >= 1`（正常查天气/闲聊后追问窗自然超时）且 `resume_after_session == true` → 触发异步 `timeOffset` 重拉流原位续播；<br>• 若 `reason == "idle_timeout" && turn_in_wake == 0`（误唤醒或喊完未说话）→ 保守清零不续播；<br>• 若 `reason` 为 `kws_exit` / `local_exit` → 清零不续播 |
-| `OnNativeYield` / `OnStopKey` / `OnClientDisconnect` | 立即 `DiscardDeferredAction()`，清零 `resume_after_session = false`，将状态切为 `kPaused`（`StopKey` 切 `kStopped` 并停止代理流） |
+| `kVoiceEnd(reason, turn_in_wake)` | **精确保守恢复**：<br>• 若 `reason == "idle_timeout" && turn_in_wake >= 1`（正常查天气/闲聊后追问窗自然超时）且 `resume_after_session == true` → 触发异步 `timeOffset` 重拉流原位续播；<br>• 若 `reason == "idle_timeout" && turn_in_wake == 0`（误唤醒或喊完未说话）→ 保守清零不续播；<br>• 若 `reason` 为 `kws_exit` / `local_exit` → 清零不续播 |
+| `kNativeYield` / `kStopKey` / `kClientDisconnect` | 立即 `DiscardDeferredAction()`，清零 `resume_after_session = false`，将状态切为 `kPaused`（`StopKey` 切 `kStopped` 并停止代理流） |
 
 4. **自动续播与故障熔断（`status=3` 与 `status=0` 严格分离 + 无锁轮询）**：
-   * **无锁约束**：`MusicMonitorThread` 在发起 `CallUbusSync("mediaplayer", "player_get_play_status", "{}")` 前必须先释放 `mu_`，拿到结果后再加锁核对 `play_gen` 与状态，严禁阻塞 `FsmActorThread` 的 `OnVoiceStart()`。
+   * **无锁约束**：`MusicMonitorThread` 在发起 `CallUbusSync("mediaplayer", "player_get_play_status", "{}")` 前必须先释放 `mu_`，拿到结果后再加锁核对 `play_gen` 与状态，严禁阻塞 `FsmActorThread` 的 `OnVoiceEvent()`。
    * **三节点低频探测**：
      1. **起播确认点（起播后第 4 秒）**：校验代理 `bytes_sent > 0` 且 LX06 `status == 1`；否则计入单曲起播失败。
      2. **播放期低频巡检（每 15 秒一次）**：及时感知用户在米家 App/物理键的外部停播（`status == 0`），并兜底在线音源元数据时长虚高导致的提前曲终（`status == 3`）。
      3. **曲终高频窗口（距剩余时长 `remaining_sec = max(10, track.duration_sec - base_offset_sec)` 结束前 5 秒起，每 2 秒一次）**。
    * **严格状态分流**：
      * **`status == 3`（自然播完）** → 自动推进队列下一首；
-     * **`status == 0`（停止/外部暂停）** → 视为外部主动停止，同步将 `MusicManager` 置为 `kStopped` 并停轮询，**严禁幽灵切歌**；
+     * **`status == 0`（停止/外部暂停）** → 视为外部主动停止，同步将 `MusicPlugin` 置为 `kStopped` 并停轮询，**严禁幽灵切歌**；
      * **`status == 1`** → 持续播放，稳定播放超过 10 秒自动清零 `consecutive_failures`。
    * **三连败熔断**：单曲失败自动跳过下一首并 `consecutive_failures++`；**连续失败达 3 次立刻清空队列、切 `kStopped` 并终止自动连播**。
 
@@ -327,7 +426,7 @@ class ICapabilityPlugin {
 
 ### 6.1 `cascade.ini` 插件配置段（`0600` 权限，密钥统一纳入 `MaskSecret`）
 
-现有 `[weather]`、`[web_search]` 保持向后兼容，新增 `[music]` 配置段（后续二期插件按 `[ir_remote]`、`[alarm]`、`[mijia]`、`[mcp.<name>]` 同模式扩展）：
+现有 `[weather]`、`[web_search]` 保持 100% 向后兼容，新增 `[music]` 配置段（后续二期/三期插件按 `[ir_remote]`、`[alarm]`、`[mijia]`、`[mcp.<name>]` 同模式扩展）：
 
 ```ini
 # --- 插件：音乐能力（直连 lxserver Subsonic + AX5 局域网流式代理，默认关闭） ---
@@ -358,42 +457,40 @@ request_timeout_ms = 8000
 
 ### 6.2 日志脱敏、配置写回保活与控制台集成
 
-* **全链路日志脱敏**：`SubsonicClient` 与 `MusicStreamProxy` 严禁打印 `t=`、`s=`、`p=`、`password` 明文。
-* **配置原子写回闭环（一期必做）**：同步扩展 `SaveCascadeConfigAtomic` 与 `AdminHttpServer`（`HandleGetConfig` / `HandlePostConfig`），完整序列化 `[music]` 并对 `password` 实行 `MaskSecret` 脱敏保活，确保手机端保存人设或灵敏度时绝不冲掉 `[music]` 配置。
+* **全链路日志脱敏**：`ToolHarness` 输出清洗层、`SubsonicClient` 与 `MusicStreamProxy` 严禁打印 `t=`、`s=`、`p=`、`password`、`api_key`、`Bearer` 明文。
+* **配置原子写回闭环（Phase 1B 必做）**：同步扩展 `SaveCascadeConfigAtomic` 与 `AdminHttpServer`（`HandleGetConfig` / `HandlePostConfig`），完整序列化 `[music]` 并对 `password` 实行 `MaskSecret` 脱敏保活，确保手机端保存人设或灵敏度时绝不冲掉 `[music]` 配置。
+* **`TurnTrace` Harness 埋点**：在 `TurnTrace` 新增 `std::vector<ToolExecutionRecord> tool_executions` 完整记录每次调用的校验状态、副作用等级、耗时、截断标记与错误码，同时保留既有顶层 `tool_name` / `tool_ms` 字段兼容现有 Web 管理台与 E2E Bench 对比脚本。
 * **控制台插件化扩展**：`AdminHttpServer::HandleStatus()` 聚合 `PluginHost::CollectStatusSnapshots()` 挂载在 `plugins` 字段下；`HandleAction()` 优先透传 `PluginHost::DispatchAdminAction(action, req)`，二期只需极少量前端卡片即可展示播放状态、红外遥控按钮或闹钟列表。
-* **`TurnTrace` 埋点**：自动记录插件触发的 `tool_name`、`tool_ms` 与 `local_intent` 标签。
 
 ---
 
 ## 7. 代码改造清单与分阶段实施路线
 
-### 7.1 模块改造清单（一期：通用 RPC 底座 + 插件内核 + `MusicPlugin`）
+### 7.1 模块改造清单（严格按 Phase 1A → Phase 1B 渐进演进）
 
-| 层次 | 文件路径 | 动作 | 核心改造内容 | 预估增量 |
+| 阶段 | 文件路径 | 动作 | 核心改造内容 | 预估增量 |
 | :--- | :--- | :--- | :--- | :--- |
-| **L1 底座** | `xiaoai-plus/src/bridge/protocol.hpp` | 修改 | 新增通用 `kUbusCallReq(0x26)`、`kUbusCallResp(0x27)` 帧编码结构 | ~35 行 |
-| **L1 底座** | `xiaoai-plus/src/device/device_control.{hpp,cpp}` | 修改 | 新增 `ExecuteUbusAllowedBounded`（对象白名单 + `1..5s` 钳位 + `\0` 检查 + `posix_spawn("/bin/ubus")`） | ~95 行 |
-| **L1 底座** | `xiaoai-plus/src/bridge/lx06_bridge_main.cpp` | 修改 | 新增独立 `UbusWorkerThread` 消费 `kUbusCallReq` + 断链 `PauseMphelperBounded()` 保底 | ~55 行 |
-| **L1 底座** | `xiaoai-plus/src/bridge/ax5_bridge_server.{hpp,cpp}` | 修改 | 新增 `SendUbusCallAsync` 与独立等待槽 `CallUbusSync` | ~85 行 |
-| **L2 内核** | `xiaoai-plus/src/cascade/plugin_iface.hpp`<br>`xiaoai-plus/src/cascade/plugin_host.{hpp,cpp}` | 新增 | 定义 `ICapabilityPlugin`、`PluginHostContext`、`PluginHost`（注册、本地意图分发、工具聚合、事件广播、控制台扩展） | ~240 行 |
-| **L2 内核** | `xiaoai-plus/src/cascade/weather_plugin.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/web_search_plugin.{hpp,cpp}` | 新增/重构 | 将既有 `WeatherClient` 与 `WebSearchClient` 薄包装收编进 `ICapabilityPlugin`，清除 `OpenAiSseLlm` 硬编码分支 | ~100 行 |
-| **L2 内核** | `xiaoai-plus/src/cascade/https_stream_client.{hpp,cpp}` | 修改 | 新增 `GetBinaryStreamFollowRedirect`（拆分建连 8s / 读写空闲 30s 超时、3 跳 302、chunked 解码、不回池） | ~120 行 |
-| **L2 内核** | `xiaoai-plus/src/cascade/llm_provider.hpp`<br>`xiaoai-plus/src/cascade/llm_openai_sse.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/cascade_app.{hpp,cpp}` | 修改 | 接入 `PluginHost`：动态 Tool 装配、`play_wait_cue`、`ShortCircuitToIdle`、`FsmActorThread` 原子 `CommitDeferredAction` 与单向事件通知 | ~190 行 |
-| **L2 内核** | `xiaoai-plus/src/cascade/cascade_config.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/admin_http_server.{hpp,cpp}`<br>`xiaoai-plus/src/cascade_main.cpp` | 修改 | `[music]` 配置解析 + `SaveCascadeConfigAtomic` 脱敏写回保活 + `PluginHost` 装配与控制台状态透传 | ~160 行 |
-| **L3 音乐** | `xiaoai-plus/src/cascade/subsonic_client.{hpp,cpp}` | 新增 | OpenSSL MD5 鉴权、`search3` 过滤排序、`getPlaylists` 按需缓存、`getSimilarSongs2`、`stream.view` 构造 | ~280 行 |
-| **L3 音乐** | `xiaoai-plus/src/cascade/music_stream_proxy.{hpp,cpp}` | 新增 | 独立 LAN Socket、IP+曲目期 Token 校验、16 KB 缓冲、`Range` 白名单（拦截 `bytes=-128`）+ `Accept-Ranges: none`、双向 `shutdown` 抢占、`on_first_audio_sent` 回调 | ~280 行 |
-| **L3 音乐** | `xiaoai-plus/src/cascade/music_plugin.{hpp,cpp}` | 新增 | 实现 `ICapabilityPlugin`：队列/历史、`MusicMonitorThread`（无锁 `CallUbusSync`、`status=3` vs `0` 严格分流、`remaining_sec` + 15s 巡检）、墙钟 `timeOffset` 续播、3 连败熔断 | ~350 行 |
-| **测试** | `xiaoai-plus/tests/cascade_offline_tests.cpp` | 修改 | 覆盖插件宿主调度、配置写回保活、Subsonic 过滤、代理 302/`bytes=-128` 416/抢占、`idle_timeout` + `turn_in_wake_` 恢复矩阵、`status=3` vs `0` 分流、3 连败熔断 | ~280 行 |
+| **Phase 1A**<br>Harness 内核<br>+ 存量重构 | `xiaoai-plus/src/cascade/plugin_iface.hpp`<br>`xiaoai-plus/src/cascade/tool_harness.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/plugin_host.{hpp,cpp}` | 新增 | `ICapabilityPlugin`、`ToolRegistry`（命名/唯一性/Schema/Prompt 预算校验）、`ToolHarness`（6 段中间件：准入预算、Schema 强校验、副作用守卫、过渡音与异常隔离、4 KB UTF-8 截断脱敏、统一埋点）与 `PluginHost` | ~380 行 |
+| **Phase 1A** | `xiaoai-plus/src/cascade/weather_plugin.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/web_search_plugin.{hpp,cpp}` | 新增 | 将既有 `WeatherClient` / `WebSearchClient` 收编为标准 `ICapabilityPlugin`，声明 `kReadOnly`、`play_wait_cue=true` 与严格 Schema | ~110 行 |
+| **Phase 1A** | `xiaoai-plus/src/cascade/llm_provider.hpp`<br>`xiaoai-plus/src/cascade/llm_openai_sse.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/turn_trace.hpp`<br>`xiaoai-plus/src/cascade/cascade_app.{hpp,cpp}`<br>`xiaoai-plus/src/cascade_main.cpp` | 重构 | 移除 `OpenAiSseLlm` 中的 `weather_`/`web_search_` 成员与全部硬编码 `if/else`；改为统一由 `PluginHost` & `ToolHarness` 驱动；支持 `ShortCircuitToIdle`、`FsmActorThread` 原子 `CommitDeferredAction`、`OnVoiceEvent` 广播与 `TurnTrace::tool_executions` | ~180 行 |
+| **Phase 1A** | `xiaoai-plus/tests/cascade_offline_tests.cpp` | 修改 | 新增 Harness 专项单测（重复注册拒启、非法参数/枚举/越界拦截、单轮超 2 次调用预算拦截、4 KB UTF-8 截断与脱敏、插件异常隔离、`WeatherPlugin`/`WebSearchPlugin` 端到端回归） | ~180 行 |
+| **Phase 1B**<br>L1 RPC 底座 | `xiaoai-plus/src/bridge/protocol.hpp`<br>`xiaoai-plus/src/device/device_control.{hpp,cpp}`<br>`xiaoai-plus/src/bridge/lx06_bridge_main.cpp`<br>`xiaoai-plus/src/bridge/ax5_bridge_server.{hpp,cpp}` | 修改 | 新增通用 `kUbusCallReq(0x26)` / `kUbusCallResp(0x27)`；LX06 端白名单 + `1..5s` 钳位 + `\0` 检查 + `posix_spawn` + 独立 `UbusWorkerThread` + 断链保底；AX5 端 `SendUbusCallAsync` / `CallUbusSync` | ~270 行 |
+| **Phase 1B**<br>L3 音乐标杆 | `xiaoai-plus/src/cascade/https_stream_client.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/subsonic_client.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/music_stream_proxy.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/music_plugin.{hpp,cpp}` | 新增/修改 | `GetBinaryStreamFollowRedirect`（8s 建连 / 30s 读写空闲、3 跳 302、chunked 解码）；`SubsonicClient`；`MusicStreamProxy`（16 KB 零落盘、`Range` 白名单防 `bytes=-128`、双向 `shutdown`、`on_first_audio_sent`）；`MusicPlugin`（队列、无锁巡检、`status=3` vs `0` 分流、墙钟 `timeOffset` 续播、3 连败熔断） | ~1,030 行 |
+| **Phase 1B** | `xiaoai-plus/src/cascade/cascade_config.{hpp,cpp}`<br>`xiaoai-plus/src/cascade/admin_http_server.{hpp,cpp}`<br>`xiaoai-plus/tests/cascade_offline_tests.cpp` | 修改 | `[music]` 配置解析与 `SaveCascadeConfigAtomic` / `AdminHttpServer` 脱敏保活 + `MusicPlugin` 离线全场景单测 | ~320 行 |
 
-> **总体增量预估**：AX5 静态二进制增量约 `180–280 KB`，运行期 `VmRSS` 增量 `< 2 MB`；LX06 二进制增量 `< 20 KB`，运行期 `VmRSS` 增量 `0 MB`。
+> **总体增量预估**：AX5 静态二进制增量约 `220–320 KB`，运行期 `VmRSS` 增量 `< 2 MB`；LX06 二进制增量 `< 20 KB`，运行期 `VmRSS` 增量 `0 MB`。
 
-### 7.2 分阶段实施与门禁验收
+### 7.2 分阶段门禁验收
 
 * **Phase 0：LX06 真机前置探针（已完成 ✅）**
   * 已在 LX06（`192.168.31.85`，固件 `1.94.13`）实测确认：`ubus player_play_url` 播放带/不带 `Content-Length` 的 192 kbps MP3 均正常清晰出声；与 `aplay 24kHz` 交替共存 `rc=0` 无 ALSA 冲突；锁定 `status=1`（播放中）/ `status=3`（自然播完）/ `status=0`（停止或 `mphelper pause`）/ `status=2`（原厂暂停）；确认 `mediaplayer`（`UA=xiaoai`）起播会发 2~3 次 `GET + Range` 且 `mphelper pause` 后不可通过 `mphelper play` 恢复。
-* **Phase 1：插件宿主内核 + `MusicPlugin` 离线闭环**
+* **Phase 1A：Harness 内核 + 存量工具零回归门禁（先合并、先验证）**
+  * `XIAOAI_CASCADE_HOST_TESTS=ON` 全量通过既有与新增 Harness 离线单测；
+  * `bash scripts/run_cascade_e2e.sh` 跑通 S0–S7 全链路（含查天气、百度千帆联网搜索、0 ms “稍等”过渡音与打断恢复），延迟与行为零退化；
+  * 确认 `OpenAiSseLlm` 源码中零 `get_weather` / `web_search` 业务字面量残留。
+* **Phase 1B：L1 RPC 底座 + `MusicPlugin` 离线闭环**
   * 严守 `[music] enabled = false` 默认零侵入；
-  * `XIAOAI_CASCADE_HOST_TESTS=ON` 全量通过 `cascade_offline_tests` 与既有 `offline-tests.sh`（既有对话、天气、联网搜索、打断、管理台零回归）。
+  * 离线单测覆盖：配置写回保活、Subsonic 过滤、代理 302/`bytes=-128` 回 416/双向 `shutdown` 抢占、`idle_timeout` + `turn_in_wake_` 恢复矩阵、`status=3` vs `0` 分流、3 连败熔断与 `FsmActorThread` 原子提交。
 * **Phase 2：交叉编译与 LX06 + AX5 真机联合验收**
 
 | 验收场景 | 硬性通过标准 |
@@ -405,7 +502,7 @@ request_timeout_ms = 8000
 | **双端资源红线** | 连续播歌 2 小时（`ch7` 持续触发 `SubbandAec`）：LX06 `VmRSS <= 4 MB`、`/data >= 6 MB`、`dropped_up_frames == 0`；AX5 净可用内存 `>= 35 MB`、`/data >= 10 MB` 且零写入；Web 控制台保存人设不丢失 `[music]` 配置 |
 
 * **Phase 3：插件生态扩展（LX06 零改动，纯改 AX5）**
-  * 按需依次上线 `IrRemotePlugin`（红外学习与发射）、`AlarmPlugin`（原厂守护闹钟）、`MijiaSilentPlugin`（静默米家控设备）与 `ExternalMcpPlugin`（Home Assistant 等外部 MCP 桥接）。
+  * 按同一 `ICapabilityPlugin` + `ToolHarness` 契约依次上线 `IrRemotePlugin`（红外学习与发射）、`AlarmPlugin`（原厂守护闹钟）、`MijiaSilentPlugin`（静默米家控设备）与 `ExternalMcpPlugin`（Home Assistant 等外部 MCP 桥接）。
 
 ---
 
@@ -424,6 +521,6 @@ request_timeout_ms = 8000
 | 路线 | 核心原理 | 优点 | 代价 / 备选定位 |
 | :--- | :--- | :--- | :--- |
 | **路线 A（一期主方案）**<br>AX5 HTTP 代理 + LX06 `ubus mediaplayer` | AX5 承接 HTTPS/302/鉴权并代理局域网 HTTP MP3，LX06 通过通用 `ubus` RPC 复用原厂播放器 | LX06 **0 新增解码内存**；Wi-Fi 下行仅 `192 kbps`；天然与小爱共享音频焦点 | 依赖原厂 `mediaplayer` 状态机（已通过 Phase 0 实测摸清全部行为特征） |
-| **路线 B（终极纯 PCM 备选）**<br>AX5 端解码（`dr_mp3`）→ 复用 `0xA55A` 给 `aplay` | AX5 单头文件 `dr_mp3` 实时解码并重采样至 24 kHz PCM 走现有 `0xA55A` 信用流控 | 全系统唯一播放器（`aplay`），毫秒级掌握进度与打断 | AX5 增加解码 CPU，Wi-Fi 下行升至 `384 kbps`；**若长期压测发现原厂 `mediaplayer` 偶发卡死，只需替换 `MusicPlugin` 内部播放后端，上层插件契约与业务代码 100% 复用** |
+| **路线 B（终极纯 PCM 备选）**<br>AX5 端解码（`dr_mp3`）→ 复用 `0xA55A` 给 `aplay` | AX5 单头文件 `dr_mp3` 实时解码并重采样至 24 kHz PCM 走现有 `0xA55A` 信用流控 | 全系统唯一播放器（`aplay`），毫秒级掌握进度与打断 | AX5 增加解码 CPU，Wi-Fi 下行升至 `384 kbps`；**若长期压测发现原厂 `mediaplayer` 偶发卡死，只需替换 `MusicPlugin` 内部播放后端，上层插件契约与 Harness 代码 100% 复用** |
 | **路线 C（`XiaoMusic` 云端模式）** | 走小米云 `MiNA /remote/ubus` + 轮询对话记录 | 免 Root | 高延迟、强依赖小米账号 Cookie、易与小爱抢话；对已 Root 的 LX06 属于舍近求远 |
 | **路线 D（DLNA 投屏）** | 利用 `mediaplayer` 内置 DLNA Renderer | 局域网标准协议 | 哑终端被动投屏，难与豆包本地唤醒/打断/上下文深度联动 |
