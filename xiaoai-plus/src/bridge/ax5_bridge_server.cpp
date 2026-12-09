@@ -1,5 +1,6 @@
 #include "bridge/ax5_bridge_server.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
@@ -111,6 +112,16 @@ void Ax5BridgeServer::SetOnNativeWake(std::function<void()> cb) {
 void Ax5BridgeServer::SetOnStopKey(std::function<void()> cb) {
   std::lock_guard<std::mutex> lk(cb_mu_);
   on_stop_key_ = std::move(cb);
+}
+
+void Ax5BridgeServer::SetOnWakeBargeIn(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lk(cb_mu_);
+  on_wake_barge_in_ = std::move(cb);
+}
+
+void Ax5BridgeServer::SetOnClientConnect(std::function<void(uint16_t, bool)> cb) {
+  std::lock_guard<std::mutex> lk(cb_mu_);
+  on_client_connect_ = std::move(cb);
 }
 
 void Ax5BridgeServer::SetOnClientDisconnect(std::function<void()> cb) {
@@ -263,6 +274,53 @@ bool Ax5BridgeServer::SendSayRepeat(const std::string& message) {
   return got && repeat_done_ && repeat_ok_;
 }
 
+void Ax5BridgeServer::SendSessionEnd() {
+  EnqueueCtrl(OutCtrl{FrameType::kSessionEnd, 0, ++ctrl_seq_, last_up_seq_.load(), 0, {}});
+}
+
+bool Ax5BridgeServer::CallLocalRpc(const std::string& req_json, std::string* resp_json,
+                                   std::chrono::milliseconds timeout,
+                                   const std::function<bool()>& is_canceled) {
+  if (!client_alive_.load() || req_json.empty()) return false;
+  if (is_canceled && is_canceled()) return false;
+  std::lock_guard<std::mutex> rpc_guard(rpc_mu_);
+  if (!client_alive_.load() || (is_canceled && is_canceled())) return false;
+  const uint32_t seq = ++ctrl_seq_;
+  {
+    std::lock_guard<std::mutex> lk(ack_mu_);
+    waiting_rpc_seq_ = seq;
+    rpc_done_ = false;
+    rpc_resp_json_.clear();
+  }
+  std::vector<uint8_t> pl(req_json.begin(), req_json.end());
+  EnqueueCtrl(OutCtrl{FrameType::kLocalRpcReq, 0, seq, 0, 0, std::move(pl)});
+
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  std::unique_lock<std::mutex> lk(ack_mu_);
+  bool got = false;
+  while (true) {
+    if (rpc_done_ || !client_alive_.load() || !running_.load() ||
+        (is_canceled && is_canceled())) {
+      got = rpc_done_;
+      break;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) break;
+    const auto step = std::min(std::chrono::milliseconds(100),
+                               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
+    ack_cv_.wait_for(lk, step > std::chrono::milliseconds(0) ? step : std::chrono::milliseconds(1),
+                     [&]() {
+                       return rpc_done_ || !client_alive_.load() || !running_.load();
+                     });
+  }
+  waiting_rpc_seq_ = 0;
+  if (got && rpc_done_) {
+    if (resp_json) *resp_json = rpc_resp_json_;
+    return true;
+  }
+  return false;
+}
+
 void Ax5BridgeServer::EnqueueCtrl(OutCtrl frame) {
   if (!client_alive_.load()) return;
   {
@@ -366,8 +424,10 @@ void Ax5BridgeServer::RunClientSession(int client_fd, const std::string& peer_ip
   std::memcpy(&hello, payload.data(), sizeof(hello));
   const std::string peer_token(hello.token, strnlen(hello.token, sizeof(hello.token)));
   const bool token_ok = bridge_cfg_.token.empty() || peer_token == bridge_cfg_.token;
-  const bool fmt_ok = (hello.version == kProtocolVersion && hello.up_channels == 3 &&
+  const bool fmt_ok = (hello.version == kProtocolVersion &&
+                       (hello.up_channels == 3 || hello.up_channels == 1) &&
                        hello.up_sample_rate == 16000 && hello.down_sample_rate == 24000);
+  const bool external_wake = (hdr.flags & kFlagExternalWake) != 0;
 
   HelloAckPayload ack{};
   ack.accepted = (token_ok && fmt_ok) ? 1 : 0;
@@ -405,15 +465,29 @@ void Ax5BridgeServer::RunClientSession(int client_fd, const std::string& peer_ip
   ++capture_generation_;
   last_up_seq_.store(0);
   total_seq_gaps_ = 0;
+  client_up_channels_.store(hello.up_channels);
+  client_external_wake_.store(external_wake);
   last_rx_ms_.store(NowMs());
   client_alive_.store(true);
-  kLog->info("bridge client {} connected (credits={} B, s32_shift={}, input_channel={})",
-             peer_ip, init_credits_bytes_, ack.s32_shift, ack.input_channel);
+  kLog->info("bridge client {} connected (up_ch={}, ext_wake={}, credits={} B, s32_shift={}, input_channel={})",
+             peer_ip, hello.up_channels, external_wake, init_credits_bytes_, ack.s32_shift,
+             ack.input_channel);
+
+  {
+    std::function<void(uint16_t, bool)> on_conn;
+    {
+      std::lock_guard<std::mutex> lk(cb_mu_);
+      on_conn = on_client_connect_;
+    }
+    if (on_conn) on_conn(hello.up_channels, external_wake);
+  }
 
   std::thread write_thread([this, client_fd]() { ClientWriteLoop(client_fd); });
   ClientReadLoop(client_fd);
 
   client_alive_.store(false);
+  client_up_channels_.store(3);
+  client_external_wake_.store(false);
   (void)shutdown(client_fd, SHUT_RDWR);
   tx_cv_.notify_all();
   ack_cv_.notify_all();
@@ -634,6 +708,15 @@ void Ax5BridgeServer::ClientReadLoop(int client_fd) {
         }
         break;
       }
+      case FrameType::kLocalRpcResp: {
+        std::lock_guard<std::mutex> lk(ack_mu_);
+        if (waiting_rpc_seq_ == hdr.seq) {
+          rpc_resp_json_.assign(reinterpret_cast<const char*>(payload.data()), payload.size());
+          rpc_done_ = true;
+          ack_cv_.notify_all();
+        }
+        break;
+      }
       case FrameType::kVolumeAck: {
         if (payload.size() >= 5) {
           const bool applied = (payload[0] != 0);
@@ -671,6 +754,15 @@ void Ax5BridgeServer::ClientReadLoop(int client_fd) {
         {
           std::lock_guard<std::mutex> lk(cb_mu_);
           cb = on_stop_key_;
+        }
+        if (cb) cb();
+        break;
+      }
+      case FrameType::kWakeBargeIn: {
+        std::function<void()> cb;
+        {
+          std::lock_guard<std::mutex> lk(cb_mu_);
+          cb = on_wake_barge_in_;
         }
         if (cb) cb();
         break;

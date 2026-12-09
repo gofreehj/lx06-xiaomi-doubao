@@ -68,12 +68,21 @@ class Ax5BridgeAdapter final : public xiaoai_plus::cascade::IBridgeAdapter {
   }
   void SetOnNativeWake(std::function<void()> cb) override { server_->SetOnNativeWake(std::move(cb)); }
   void SetOnStopKey(std::function<void()> cb) override { server_->SetOnStopKey(std::move(cb)); }
+  void SetOnWakeBargeIn(std::function<void()> cb) override {
+    server_->SetOnWakeBargeIn(std::move(cb));
+  }
+  void SetOnClientConnect(std::function<void(uint16_t, bool)> cb) override {
+    server_->SetOnClientConnect(std::move(cb));
+  }
   void SetOnClientDisconnect(std::function<void()> cb) override {
     server_->SetOnClientDisconnect(std::move(cb));
   }
 
   bool NativeBlocked() const override { return server_->NativeBlocked(); }
   bool ClientConnected() const override { return server_->ClientConnected(); }
+  bool SupportsLocalRpc() const override {
+    return server_->ClientConnected() && server_->ClientExternalWake();
+  }
   uint64_t PlayerGeneration() const override { return server_->PlayerGeneration(); }
   bool Play(const std::vector<uint8_t>& chunk, uint64_t generation, bool notify) override {
     return server_->Play(chunk, generation, notify);
@@ -87,6 +96,12 @@ class Ax5BridgeAdapter final : public xiaoai_plus::cascade::IBridgeAdapter {
   void SendLedNativeTakeover() override { server_->SendLedNativeTakeover(); }
   void SendMphelperPause() override { server_->SendMphelperPause(); }
   void SendVolumeAdjust(int direction) override { server_->SendVolumeAdjust(direction); }
+  void SendSessionEnd() override { server_->SendSessionEnd(); }
+  bool CallLocalRpc(const std::string& req_json, std::string* resp_json,
+                    std::chrono::milliseconds timeout,
+                    const std::function<bool()>& is_canceled) override {
+    return server_->CallLocalRpc(req_json, resp_json, timeout, is_canceled);
+  }
 
  private:
   std::unique_ptr<xiaoai_plus::bridge::Ax5BridgeServer> server_;
@@ -170,8 +185,15 @@ int main(int argc, char** argv) {
 
   std::shared_ptr<xiaoai_plus::cascade::LlmProvider> llm;
   if (cfg.llm.provider == "openai_sse") {
+    auto local_rpc = [bridge](const std::string& req_json, std::string* resp_json,
+                              std::chrono::milliseconds timeout,
+                              const std::function<bool()>& is_canceled) {
+      return bridge->CallLocalRpc(req_json, resp_json, timeout, is_canceled);
+    };
+    auto local_rpc_avail = [bridge]() { return bridge->SupportsLocalRpc(); };
     llm = std::make_shared<xiaoai_plus::cascade::OpenAiSseLlm>(
-        cfg.llm, cfg.conversation, http_client, cost_meter, web_search, weather);
+        cfg.llm, cfg.conversation, http_client, cost_meter, web_search, weather,
+        std::move(local_rpc), std::move(local_rpc_avail));
   } else {
     spdlog::error("Unsupported llm.provider: {}", cfg.llm.provider);
     return 1;

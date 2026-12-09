@@ -314,6 +314,8 @@ class FakeBridge final : public IBridgeAdapter {
   void SetOnAudioUp(std::function<void(const std::vector<uint8_t>&)> cb) override { on_audio_up = std::move(cb); }
   void SetOnNativeWake(std::function<void()> cb) override { on_native_wake = std::move(cb); }
   void SetOnStopKey(std::function<void()> cb) override { on_stop_key = std::move(cb); }
+  void SetOnWakeBargeIn(std::function<void()> cb) override { on_wake_barge_in = std::move(cb); }
+  void SetOnClientConnect(std::function<void(uint16_t, bool)> cb) override { on_client_connect = std::move(cb); }
   void SetOnClientDisconnect(std::function<void()> cb) override { on_client_disconnect = std::move(cb); }
 
   bool NativeBlocked() const override { return native_blocked.load(); }
@@ -346,10 +348,13 @@ class FakeBridge final : public IBridgeAdapter {
   void SendLedNativeTakeover() override { native_takeover_count.fetch_add(1); }
   void SendMphelperPause() override { mphelper_pause_count.fetch_add(1); }
   void SendVolumeAdjust(int dir) override { last_volume_dir.store(dir); }
+  void SendSessionEnd() override { session_end_count.fetch_add(1); }
 
   std::function<void(const std::vector<uint8_t>&)> on_audio_up;
   std::function<void()> on_native_wake;
   std::function<void()> on_stop_key;
+  std::function<void()> on_wake_barge_in;
+  std::function<void(uint16_t, bool)> on_client_connect;
   std::function<void()> on_client_disconnect;
 
   std::atomic<bool> native_blocked{false};
@@ -360,6 +365,7 @@ class FakeBridge final : public IBridgeAdapter {
   std::atomic<int64_t> last_drain_timeout_ms{0};
   std::atomic<int> native_takeover_count{0};
   std::atomic<int> mphelper_pause_count{0};
+  std::atomic<int> session_end_count{0};
   std::atomic<int> last_volume_dir{0};
 
   std::mutex mu;
@@ -733,6 +739,99 @@ password = test_admin_pwd
   std::cout << "[PASS] TestAdminHttpServerAndAtomicSave\n";
 }
 
+// ============================================================================
+// 9. WebAdmin External-Wake Mono Mode, Barge-In, SessionEnd & 3-ch Reset
+// ============================================================================
+void TestExternalWakeMonoAndSessionEnd() {
+  auto make_mono = [](size_t samples, int16_t val) {
+    std::vector<uint8_t> buf(samples * 2);
+    auto* p = reinterpret_cast<int16_t*>(buf.data());
+    for (size_t i = 0; i < samples; ++i) p[i] = val;
+    return buf;
+  };
+
+  CascadeConfig cfg;
+  cfg.conversation.short_silence_ms = 200;
+  cfg.conversation.long_silence_ms = 300;
+  cfg.conversation.wake_cue_mute_ms = 60;
+  cfg.conversation.wake_reply_text.clear();
+  cfg.conversation.tool_wait_text.clear();
+  cfg.tts.playback_gain = 1.0f;
+
+  auto bridge = std::make_shared<FakeBridge>();
+  auto frontend = std::make_shared<FakeFrontend>();
+  auto kws = std::make_shared<FakeKws>();
+  auto asr = std::make_shared<FakeAsr>();
+  auto llm = std::make_shared<FakeLlm>();
+  auto tts = std::make_shared<FakeTts>();
+
+  CascadeApp app(cfg, bridge, frontend, kws, asr, llm, tts);
+  assert(app.Start());
+  assert(app.State() == CascadeState::kIdle);
+
+  // 1) WebAdmin client connects with up_channels=1, external_wake=true -> auto LISTENING, no mphelper pause
+  bridge->on_client_connect(1, true);
+  assert(WaitUntil([&]() { return app.State() == CascadeState::kListening; }));
+  assert(bridge->mphelper_pause_count.load() == 0);
+
+  // 2) Wait past mute window and stream mono 16kHz PCM -> bypasses WebRTC APM, feeds ASR directly
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  for (int i = 0; i < 6; ++i) {
+    bridge->on_audio_up(make_mono(640, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  for (int i = 0; i < 8; ++i) {
+    bridge->on_audio_up(make_mono(640, 10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  assert(WaitUntil([&]() { return app.Metrics().turns_completed.load() == 1; }));
+  assert(WaitUntil([&]() { return app.State() == CascadeState::kListening; }));
+  assert(frontend->cap_calls.load() == 0);
+  assert(frontend->rev_calls.load() == 0);
+  assert(asr->fed_samples.load() > 0);
+
+  // 3) Mid-speech external re-wake barge-in interrupts RESPONDING and returns to LISTENING
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  llm->deltas = {"这是一段很长的播报内容，", "测试二次唤醒打断。"};
+  llm->delay_ms_per_delta = 150;
+  llm->deltas_emitted.store(0);
+  for (int i = 0; i < 6; ++i) {
+    bridge->on_audio_up(make_mono(640, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  for (int i = 0; i < 8; ++i) {
+    bridge->on_audio_up(make_mono(640, 10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  assert(WaitUntil([&]() { return app.State() == CascadeState::kResponding; }));
+  const int prev_int = bridge->interrupt_count.load();
+  bridge->on_wake_barge_in();
+  assert(WaitUntil([&]() {
+    return app.State() == CascadeState::kListening && bridge->interrupt_count.load() > prev_int;
+  }, 200));
+
+  // 4) Stop/exit returns to IDLE and sends kSessionEnd so WebAdmin releases session-run
+  bridge->on_stop_key();
+  assert(WaitUntil([&]() { return app.State() == CascadeState::kIdle; }));
+  assert(bridge->session_end_count.load() >= 1);
+
+  // 5) Disconnect resets client mode back to default 3-ch non-external-wake cleanly
+  bridge->on_client_disconnect();
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  bridge->on_client_connect(3, false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  assert(app.State() == CascadeState::kIdle);
+  const int prev_end = bridge->session_end_count.load();
+  // Feed 3-ch frame and verify WebRTC APM path is active again
+  std::vector<uint8_t> frame3ch(640 * 6, 0);
+  bridge->on_audio_up(frame3ch);
+  assert(WaitUntil([&]() { return frontend->cap_calls.load() > 0 && frontend->rev_calls.load() > 0; }));
+  assert(bridge->session_end_count.load() == prev_end);
+
+  app.Stop();
+  std::cout << "[PASS] TestExternalWakeMonoAndSessionEnd\n";
+}
+
 }  // namespace
 
 int main() {
@@ -744,6 +843,7 @@ int main() {
   TestCascadeAppFsmAndInterrupt();
   TestCostMeter();
   TestAdminHttpServerAndAtomicSave();
+  TestExternalWakeMonoAndSessionEnd();
   std::cout << "ALL CASCADE OFFLINE TESTS PASSED!\n";
   return 0;
 }

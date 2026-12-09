@@ -56,10 +56,13 @@ class IBridgeAdapter {
   virtual void SetOnAudioUp(std::function<void(const std::vector<uint8_t>&)> cb) = 0;
   virtual void SetOnNativeWake(std::function<void()> cb) = 0;
   virtual void SetOnStopKey(std::function<void()> cb) = 0;
+  virtual void SetOnWakeBargeIn(std::function<void()>) {}
+  virtual void SetOnClientConnect(std::function<void(uint16_t up_channels, bool external_wake)>) {}
   virtual void SetOnClientDisconnect(std::function<void()> cb) = 0;
 
   virtual bool NativeBlocked() const = 0;
   virtual bool ClientConnected() const { return true; }
+  virtual bool SupportsLocalRpc() const { return false; }
 
   virtual uint64_t PlayerGeneration() const = 0;
   virtual bool Play(const std::vector<uint8_t>& chunk, uint64_t generation, bool notify = true) = 0;
@@ -70,6 +73,12 @@ class IBridgeAdapter {
   virtual void SendLedNativeTakeover() = 0;
   virtual void SendMphelperPause() = 0;
   virtual void SendVolumeAdjust(int direction) = 0;
+  virtual void SendSessionEnd() {}
+  virtual bool CallLocalRpc(const std::string&, std::string*,
+                            std::chrono::milliseconds = std::chrono::milliseconds(15000),
+                            const std::function<bool()>& = nullptr) {
+    return false;
+  }
 };
 
 // Thin frontend DSP abstraction over dsp::AecWebrtc (continuously fed across all states).
@@ -195,6 +204,8 @@ class CascadeApp {
   std::shared_ptr<CostMeter> meter_;
 
   std::atomic<bool> running_{false};
+  std::atomic<uint16_t> client_up_channels_{3};
+  std::atomic<bool> client_external_wake_{false};
   std::atomic<CascadeState> state_{CascadeState::kIdle};
   std::atomic<uint64_t> turn_id_{0};
   std::atomic<uint64_t> wake_id_{0};

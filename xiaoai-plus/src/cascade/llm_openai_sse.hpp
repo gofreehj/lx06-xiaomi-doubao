@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,12 +20,19 @@ namespace xiaoai_plus::cascade {
 // Works with Volcano Ark, SiliconFlow, DashScope, DeepSeek, and OpenAI.
 class OpenAiSseLlm final : public LlmProvider {
  public:
+  using LocalRpcCallback = std::function<bool(const std::string& req_json,
+                                              std::string* resp_json,
+                                              std::chrono::milliseconds timeout,
+                                              const std::function<bool()>& is_canceled)>;
+
   OpenAiSseLlm(LlmConfig llm_cfg,
                ConversationConfig conv_cfg,
                std::shared_ptr<HttpsStreamClient> http_client,
                std::shared_ptr<CostMeter> cost_meter = nullptr,
                std::shared_ptr<WebSearchClient> web_search = nullptr,
-               std::shared_ptr<WeatherClient> weather = nullptr);
+               std::shared_ptr<WeatherClient> weather = nullptr,
+               LocalRpcCallback local_rpc = nullptr,
+               std::function<bool()> local_rpc_available = nullptr);
 
   const char* Name() const override { return "openai_sse"; }
 
@@ -57,6 +65,8 @@ class OpenAiSseLlm final : public LlmProvider {
   std::shared_ptr<CostMeter> meter_;
   std::shared_ptr<WebSearchClient> web_search_;
   std::shared_ptr<WeatherClient> weather_;
+  LocalRpcCallback local_rpc_;
+  std::function<bool()> local_rpc_available_;
 
   mutable std::mutex mu_;
   std::deque<HistoryTurn> history_;

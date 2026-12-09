@@ -102,7 +102,25 @@ bool CascadeApp::Start() {
   bridge_->SetOnStopKey([this]() {
     PostEvent(FsmEvent{EventType::kStopKey, 0, "stop_key"});
   });
+  bridge_->SetOnWakeBargeIn([this]() {
+    PostEvent(FsmEvent{EventType::kKwsWake, 0, "external_wake_barge_in"});
+  });
+  bridge_->SetOnClientConnect([this](uint16_t up_channels, bool external_wake) {
+    client_up_channels_.store(up_channels == 1 ? 1 : 3, std::memory_order_release);
+    client_external_wake_.store(external_wake, std::memory_order_release);
+    spdlog::info("CascadeApp: bridge client connected (up_channels={}, external_wake={})",
+                 up_channels, external_wake);
+    if (external_wake) {
+      PostEvent(FsmEvent{EventType::kKwsWake, 0, "external_wake"});
+    }
+  });
   bridge_->SetOnClientDisconnect([this]() {
+    client_up_channels_.store(3, std::memory_order_release);
+    client_external_wake_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> alk(audio_mu_);
+      audio_queue_.clear();
+    }
     PostEvent(FsmEvent{EventType::kClientDisconnect, 0, "client_disconnect"});
   });
 
@@ -178,50 +196,80 @@ void CascadeApp::AudioFrontLoop() {
       audio_queue_.pop_front();
     }
 
-    // Input format: interleaved 3-ch 16kHz S16_LE (6 bytes per sample frame)
-    if (frame3ch.size() < 6 || (frame3ch.size() % 6) != 0) continue;
-    const size_t n_samples = frame3ch.size() / 6;
-    const size_t mono_bytes = n_samples * 2;
+    const uint16_t up_ch = client_up_channels_.load(std::memory_order_acquire);
+    const bool ext_wake = client_external_wake_.load(std::memory_order_acquire);
+    std::vector<uint8_t> clean_pcm;
+    size_t n_samples = 0;
 
-    ch0_bytes.resize(mono_bytes);
-    ch1_bytes.resize(mono_bytes);
-    ch2_bytes.resize(mono_bytes);
+    if (up_ch == 1) {
+      // WebAdmin mono mode: input is already 16kHz mono S16_LE post-AEC/DNN stream from processed-mic-read.
+      if (frame3ch.size() < 2 || (frame3ch.size() % 2) != 0) continue;
+      n_samples = frame3ch.size() / 2;
+      clean_pcm = std::move(frame3ch);
+    } else {
+      // Standard 3-ch mode: interleaved 3-ch 16kHz S16_LE (6 bytes per sample frame)
+      if (frame3ch.size() < 6 || (frame3ch.size() % 6) != 0) continue;
+      n_samples = frame3ch.size() / 6;
+      const size_t mono_bytes = n_samples * 2;
 
-    const auto* in = reinterpret_cast<const int16_t*>(frame3ch.data());
-    auto* c0 = reinterpret_cast<int16_t*>(ch0_bytes.data());
-    auto* c1 = reinterpret_cast<int16_t*>(ch1_bytes.data());
-    auto* c2 = reinterpret_cast<int16_t*>(ch2_bytes.data());
-    for (size_t i = 0; i < n_samples; ++i) {
-      c0[i] = in[3 * i + 0];  // KWS beam
-      c1[i] = in[3 * i + 1];  // Capture beam
-      c2[i] = in[3 * i + 2];  // ch7 playback reference
-    }
+      ch0_bytes.resize(mono_bytes);
+      ch1_bytes.resize(mono_bytes);
+      ch2_bytes.resize(mono_bytes);
 
-    // 1. Continuously feed WebRTC APM across ALL states so adaptive AEC stays hot.
-    std::vector<uint8_t> clean_pcm = ch1_bytes;
-    if (frontend_) {
-      frontend_->AnalyzeReverseStream(ch2_bytes.data(), ch2_bytes.size());
-      auto processed = frontend_->ProcessCaptureStream(ch1_bytes.data(), ch1_bytes.size());
-      if (!processed.empty()) clean_pcm = std::move(processed);
+      const auto* in = reinterpret_cast<const int16_t*>(frame3ch.data());
+      auto* c0 = reinterpret_cast<int16_t*>(ch0_bytes.data());
+      auto* c1 = reinterpret_cast<int16_t*>(ch1_bytes.data());
+      auto* c2 = reinterpret_cast<int16_t*>(ch2_bytes.data());
+      for (size_t i = 0; i < n_samples; ++i) {
+        c0[i] = in[3 * i + 0];  // KWS beam
+        c1[i] = in[3 * i + 1];  // Capture beam
+        c2[i] = in[3 * i + 2];  // ch7 playback reference
+      }
+
+      // 1. Continuously feed WebRTC APM across ALL states so adaptive AEC stays hot.
+      clean_pcm = ch1_bytes;
+      if (frontend_) {
+        frontend_->AnalyzeReverseStream(ch2_bytes.data(), ch2_bytes.size());
+        auto processed = frontend_->ProcessCaptureStream(ch1_bytes.data(), ch1_bytes.size());
+        if (!processed.empty()) clean_pcm = std::move(processed);
+      }
     }
 
     const CascadeState cur_state = state_.load(std::memory_order_acquire);
 
     // 2. KWS detection (disabled while YIELDED to native XiaoAI).
+    // In external-wake mono mode, wake is owned by WebAdmin; only allow strong exit words during active turns.
     if (kws_ && cur_state != CascadeState::kYielded) {
-      kws_agc.Process(c0, n_samples);
-      if (auto hit = kws_->AcceptPcm16(ch0_bytes.data(), ch0_bytes.size(), 16000, 1, 16)) {
-        const bool is_exit = !wakeup::StrongExitWord(hit->keyword).empty();
-        if (is_exit) {
-          if (cur_state == CascadeState::kResponding && echo_guard_.Contains(hit->keyword)) {
-            metrics_.echo_exits_blocked.fetch_add(1, std::memory_order_relaxed);
-            spdlog::info("CascadeApp: blocked echo-triggered exit keyword '{}'", hit->keyword);
-          } else if (cur_state == CascadeState::kListening || cur_state == CascadeState::kResponding) {
-            PostEvent(FsmEvent{EventType::kKwsExit, turn_id_.load(std::memory_order_acquire), hit->keyword});
+      if (up_ch == 1 && ext_wake) {
+        if (cur_state == CascadeState::kResponding) {
+          if (auto hit = kws_->AcceptPcm16(clean_pcm.data(), clean_pcm.size(), 16000, 1, 16)) {
+            const bool is_exit = !wakeup::StrongExitWord(hit->keyword).empty();
+            if (is_exit) {
+              if (echo_guard_.Contains(hit->keyword)) {
+                metrics_.echo_exits_blocked.fetch_add(1, std::memory_order_relaxed);
+                spdlog::info("CascadeApp: blocked echo-triggered exit keyword '{}'", hit->keyword);
+              } else {
+                PostEvent(FsmEvent{EventType::kKwsExit, turn_id_.load(std::memory_order_acquire), hit->keyword});
+              }
+            }
           }
-        } else {
-          // Wake word hit (e.g. "豆包豆包")
-          PostEvent(FsmEvent{EventType::kKwsWake, turn_id_.load(std::memory_order_acquire), hit->keyword});
+        }
+      } else if (up_ch == 3) {
+        auto* c0 = reinterpret_cast<int16_t*>(ch0_bytes.data());
+        kws_agc.Process(c0, n_samples);
+        if (auto hit = kws_->AcceptPcm16(ch0_bytes.data(), ch0_bytes.size(), 16000, 1, 16)) {
+          const bool is_exit = !wakeup::StrongExitWord(hit->keyword).empty();
+          if (is_exit) {
+            if (cur_state == CascadeState::kResponding && echo_guard_.Contains(hit->keyword)) {
+              metrics_.echo_exits_blocked.fetch_add(1, std::memory_order_relaxed);
+              spdlog::info("CascadeApp: blocked echo-triggered exit keyword '{}'", hit->keyword);
+            } else if (cur_state == CascadeState::kListening || cur_state == CascadeState::kResponding) {
+              PostEvent(FsmEvent{EventType::kKwsExit, turn_id_.load(std::memory_order_acquire), hit->keyword});
+            }
+          } else {
+            // Wake word hit (e.g. "豆包豆包")
+            PostEvent(FsmEvent{EventType::kKwsWake, turn_id_.load(std::memory_order_acquire), hit->keyword});
+          }
         }
       }
     }
@@ -322,7 +370,14 @@ void CascadeApp::EnterIdleLocked(const char* reason) {
   state_.store(CascadeState::kIdle, std::memory_order_release);
   state_entered_at_ = std::chrono::steady_clock::now();
   if (kws_) kws_->SetExitWordsEnabled(false, false);
-  if (bridge_) bridge_->SendLedMode(device::LedMode::kOff);
+  if (bridge_) {
+    bridge_->SendLedMode(device::LedMode::kOff);
+    if (client_external_wake_.load(std::memory_order_acquire) &&
+        prev != CascadeState::kIdle &&
+        std::strcmp(reason, "client_disconnect") != 0) {
+      bridge_->SendSessionEnd();
+    }
+  }
   spdlog::info("CascadeFSM: {} -> IDLE ({})", CascadeStateName(prev), reason);
 }
 
@@ -342,7 +397,10 @@ void CascadeApp::EnterListeningLocked(bool play_wake_cue, const char* reason) {
 
   if (kws_) kws_->SetExitWordsEnabled(true, false);
   if (bridge_) {
-    bridge_->SendMphelperPause();
+    if (!client_external_wake_.load(std::memory_order_acquire)) {
+      // In WebAdmin external-wake mode, session-run handles uniform 13ms music ducking and auto-resume.
+      bridge_->SendMphelperPause();
+    }
     bridge_->SendLedMode(device::LedMode::kListen);
     if (play_wake_cue) {
       std::vector<uint8_t> reply_pcm;

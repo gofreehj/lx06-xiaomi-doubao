@@ -20,6 +20,7 @@ inline constexpr uint32_t kDefaultCreditBytes = 73728;  // ~1.5s @ 24kHz mono S1
 // Frame header flags
 inline constexpr uint8_t kFlagNotify = 0x01;
 inline constexpr uint8_t kFlagRefPlaying = 0x02;
+inline constexpr uint8_t kFlagExternalWake = 0x04;
 
 enum class FrameType : uint8_t {
   kHello = 0x01,
@@ -30,6 +31,7 @@ enum class FrameType : uint8_t {
   kAudioDrain = 0x13,
   kChunkAck = 0x14,
   kDrainAck = 0x15,
+  kSessionEnd = 0x16,
   kLedCmd = 0x20,
   kMphelperPause = 0x21,
   kVolumeCmd = 0x22,
@@ -38,6 +40,9 @@ enum class FrameType : uint8_t {
   kSayRepeatAck = 0x25,
   kNativeWake = 0x30,
   kKeyEvent = 0x31,
+  kLocalRpcReq = 0x32,
+  kLocalRpcResp = 0x33,
+  kWakeBargeIn = 0x34,
   kPing = 0x40,
   kPong = 0x41,
 };

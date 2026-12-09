@@ -32,13 +32,17 @@ OpenAiSseLlm::OpenAiSseLlm(LlmConfig llm_cfg,
                            std::shared_ptr<HttpsStreamClient> http_client,
                            std::shared_ptr<CostMeter> cost_meter,
                            std::shared_ptr<WebSearchClient> web_search,
-                           std::shared_ptr<WeatherClient> weather)
+                           std::shared_ptr<WeatherClient> weather,
+                           LocalRpcCallback local_rpc,
+                           std::function<bool()> local_rpc_available)
     : llm_cfg_(std::move(llm_cfg)),
       conv_cfg_(std::move(conv_cfg)),
       http_(std::move(http_client)),
       meter_(std::move(cost_meter)),
       web_search_(std::move(web_search)),
-      weather_(std::move(weather)) {}
+      weather_(std::move(weather)),
+      local_rpc_(std::move(local_rpc)),
+      local_rpc_available_(std::move(local_rpc_available)) {}
 
 std::string OpenAiSseLlm::FormatLocalTimePrefix() {
   static const char* kWeekdays[7] = {
@@ -89,6 +93,7 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
   nlohmann::json messages = nlohmann::json::array();
   const bool ws_on = (web_search_ && web_search_->Enabled());
   const bool wt_on = (weather_ && weather_->Enabled());
+  const bool rpc_on = (local_rpc_ && (!local_rpc_available_ || local_rpc_available_()));
   std::string sys_prompt;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -101,6 +106,9 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
     }
     if (ws_on) {
       sys += "仅当用户询问今天或近期新闻、交通限行、实时股价等必须联网才能知道的时效信息，或明确要求上网搜索时，才调用web_search工具；日常闲聊、笑话、常识、科普百科直接回答，不要调用任何工具。";
+    }
+    if (rpc_on) {
+      sys += "当用户控制智能家居设备、调节灯光/空调/窗帘或查询设备状态时调用mijia_control工具；当用户要求播放音乐、点歌、切歌、暂停或停止播放音乐时调用music_control工具。";
     }
     messages.push_back({{"role", "system"}, {"content", sys}});
   }
@@ -132,7 +140,7 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
       {"stream_options", {{"include_usage", true}}},
   };
 
-  if (ws_on || wt_on) {
+  if (ws_on || wt_on || rpc_on) {
     nlohmann::json tools = nlohmann::json::array();
     if (wt_on) {
       tools.push_back({
@@ -162,6 +170,39 @@ nlohmann::json OpenAiSseLlm::BuildRequestBody(const std::string& user_text) cons
                 {"topic", {{"type", "string"}, {"enum", {"general", "news"}}}},
                 {"time_range", {{"type", "string"}, {"enum", {"day", "week", "month", "year"}}}}}},
               {"required", nlohmann::json::array({"query"})}}}}},
+      });
+    }
+    if (rpc_on) {
+      tools.push_back({
+          {"type", "function"},
+          {"function",
+           {{"name", "mijia_control"},
+            {"description",
+             "通过音箱本机米家服务控制智能家居设备或查询设备状态（如开关灯、调亮度、空调温度/模式、窗帘、查询室内温湿度）。"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties",
+               {{"command",
+                 {{"type", "string"},
+                  {"description", "自然语言设备控制或状态查询指令，例如：打开客厅灯、把卧室空调调到26度、客厅灯开着吗"}}}}},
+              {"required", nlohmann::json::array({"command"})}}}}},
+      });
+      tools.push_back({
+          {"type", "function"},
+          {"function",
+           {{"name", "music_control"},
+            {"description", "在音箱上点播在线音乐或执行切歌、上一首、重播、继续、停止、切换单曲循环等播控操作。"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties",
+               {{"action",
+                 {{"type", "string"},
+                  {"enum", {"play", "next", "previous", "replay", "resume", "stop", "mode"}},
+                  {"description", "播放操作类型"}}},
+                {"query",
+                 {{"type", "string"},
+                  {"description", "当action为play时填歌名/歌手/歌单，为mode时填single或ordered，其余留空"}}}}},
+              {"required", nlohmann::json::array({"action"})}}}}},
       });
     }
     body["tools"] = std::move(tools);
@@ -324,7 +365,9 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
     }
 
     // If the model requested tool_calls on round 0 and any tool is enabled, execute and run round 1.
-    const bool any_tool_enabled = (web_search_ && web_search_->Enabled()) || (weather_ && weather_->Enabled());
+    const bool rpc_on = (local_rpc_ && (!local_rpc_available_ || local_rpc_available_()));
+    const bool any_tool_enabled =
+        (web_search_ && web_search_->Enabled()) || (weather_ && weather_->Enabled()) || rpc_on;
     if (round == 0 && !tool_calls.empty() && any_tool_enabled) {
       nlohmann::json assistant_tcs = nlohmann::json::array();
       for (const auto& [idx, tc] : tool_calls) {
@@ -342,7 +385,8 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
       for (const auto& [idx, tc] : tool_calls) {
         const std::string call_id = tc.id.empty() ? ("call_" + std::to_string(idx)) : tc.id;
         std::string tool_output;
-        if (on_tool_start && (tc.name == "get_weather" || tc.name == "web_search")) {
+        if (on_tool_start &&
+            (tc.name == "get_weather" || tc.name == "web_search" || tc.name == "music_control")) {
           on_tool_start(tc.name);
         }
         if (tc.name == "get_weather" && weather_ && weather_->Enabled()) {
@@ -383,6 +427,66 @@ LlmResult OpenAiSseLlm::StreamChat(uint64_t turn_id,
           res.tool_ms += ms;
           spdlog::info("OpenAiSseLlm: turn={} web_search('{}') took {}ms (out={}B)",
                        turn_id, query, ms, tool_output.size());
+        } else if (tc.name == "mijia_control" && rpc_on) {
+          std::string command;
+          try {
+            auto args = nlohmann::json::parse(tc.arguments);
+            if (args.is_object() && args.contains("command") && args["command"].is_string()) {
+              command = args["command"].get<std::string>();
+            }
+          } catch (...) {
+          }
+          const auto t0 = std::chrono::steady_clock::now();
+          std::string resp;
+          const std::string req =
+              nlohmann::json({{"target", "mijia"}, {"command", command}}).dump();
+          auto is_canceled = [&]() -> bool { return cancel && cancel->IsCancelled(); };
+          if (local_rpc_(req, &resp, std::chrono::milliseconds(16000), is_canceled) &&
+              !resp.empty()) {
+            tool_output = resp;
+          } else {
+            tool_output = nlohmann::json({{"code", 1}, {"message", "音箱米家控制未响应"}}).dump();
+          }
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          res.tool_name = "mijia_control";
+          res.tool_ms += ms;
+          spdlog::info("OpenAiSseLlm: turn={} mijia_control('{}') took {}ms (out={}B)",
+                       turn_id, command, ms, tool_output.size());
+        } else if (tc.name == "music_control" && rpc_on) {
+          std::string action, query;
+          try {
+            auto args = nlohmann::json::parse(tc.arguments);
+            if (args.is_object()) {
+              action = args.value("action", "");
+              query = args.value("query", "");
+            }
+          } catch (...) {
+          }
+          const auto t0 = std::chrono::steady_clock::now();
+          std::string resp;
+          const std::string req =
+              nlohmann::json({{"target", "music"}, {"action", action}, {"query", query}}).dump();
+          auto rpc_timeout = std::chrono::milliseconds(14000);
+          if (action == "play") {
+            rpc_timeout = std::chrono::milliseconds(38000);
+          } else if (action == "next" || action == "previous" || action == "replay") {
+            rpc_timeout = std::chrono::milliseconds(24000);
+          }
+          auto is_canceled = [&]() -> bool { return cancel && cancel->IsCancelled(); };
+          if (local_rpc_(req, &resp, rpc_timeout, is_canceled) && !resp.empty()) {
+            tool_output = resp;
+          } else {
+            tool_output = nlohmann::json({{"code", 1}, {"message", "音箱音乐服务未响应"}}).dump();
+          }
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+          res.tool_name = "music_control";
+          res.tool_ms += ms;
+          spdlog::info("OpenAiSseLlm: turn={} music_control('{}','{}') took {}ms (out={}B)",
+                       turn_id, action, query, ms, tool_output.size());
         } else {
           tool_output = nlohmann::json({{"error", "unsupported tool: " + tc.name}}).dump();
         }

@@ -42,6 +42,8 @@ class Ax5BridgeServer {
   void SetOnAudioUp(std::function<void(const std::vector<uint8_t>&, const audio::CaptureStamp&, bool)> cb);
   void SetOnNativeWake(std::function<void()> cb);
   void SetOnStopKey(std::function<void()> cb);
+  void SetOnWakeBargeIn(std::function<void()> cb);
+  void SetOnClientConnect(std::function<void(uint16_t up_channels, bool external_wake)> cb);
   void SetOnClientDisconnect(std::function<void()> cb);
 
   // RemoteNativeWakeState (matches NativeWakeMonitor::Blocked semantics)
@@ -63,9 +65,15 @@ class Ax5BridgeServer {
   void SendMphelperPause();
   void SendVolumeAdjust(int direction);
   bool SendSayRepeat(const std::string& message);
+  void SendSessionEnd();
+  bool CallLocalRpc(const std::string& req_json, std::string* resp_json,
+                    std::chrono::milliseconds timeout = std::chrono::milliseconds(15000),
+                    const std::function<bool()>& is_canceled = nullptr);
 
   uint64_t CaptureGeneration() const { return capture_generation_.load(); }
   bool ClientConnected() const { return client_alive_.load(); }
+  uint16_t ClientUpChannels() const { return client_up_channels_.load(); }
+  bool ClientExternalWake() const { return client_external_wake_.load(); }
 
  private:
   struct OutCtrl {
@@ -108,6 +116,8 @@ class Ax5BridgeServer {
   std::mutex client_mu_;
   int active_client_fd_{-1};
   std::atomic<bool> client_alive_{false};
+  std::atomic<uint16_t> client_up_channels_{3};
+  std::atomic<bool> client_external_wake_{false};
   std::atomic<uint64_t> capture_generation_{0};
   std::atomic<uint32_t> last_up_seq_{0};
   std::atomic<uint32_t> ctrl_seq_{0};
@@ -119,6 +129,8 @@ class Ax5BridgeServer {
   std::function<void(const std::vector<uint8_t>&, const audio::CaptureStamp&, bool)> on_audio_up_;
   std::function<void()> on_native_wake_;
   std::function<void()> on_stop_key_;
+  std::function<void()> on_wake_barge_in_;
+  std::function<void(uint16_t, bool)> on_client_connect_;
   std::function<void()> on_client_disconnect_;
   std::function<void(uint64_t, ChunkResult)> on_scoped_chunk_processed_;
   std::function<void(bool)> on_chunk_processed_;
@@ -149,6 +161,10 @@ class Ax5BridgeServer {
   uint32_t waiting_repeat_seq_{0};
   bool repeat_done_{false};
   bool repeat_ok_{false};
+  std::mutex rpc_mu_;
+  uint32_t waiting_rpc_seq_{0};
+  bool rpc_done_{false};
+  std::string rpc_resp_json_;
 };
 
 }  // namespace xiaoai_plus::bridge
